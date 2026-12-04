@@ -1,4 +1,4 @@
-"""Text-column detection and the cell texts handed to an encoder."""
+"""Text- and image-column detection and the cell texts handed to an encoder."""
 
 from __future__ import annotations
 
@@ -80,3 +80,25 @@ def detect_text_columns(df) -> list:
 def column_texts(s) -> list:
     """Values as strings, with missing values as "Unknown Value"."""
     return s.astype(object).fillna(MISSING_TEXT).astype(str).tolist()
+
+
+IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tiff", ".webp", ".jpe")
+
+
+def _is_image_value(v) -> bool:
+    if hasattr(v, "convert") and hasattr(v, "size") and hasattr(v, "mode"):  # a PIL image
+        return True
+    return isinstance(v, str) and any(sfx in v.lower() for sfx in IMAGE_SUFFIXES)
+
+
+def detect_image_columns(df) -> list:
+    """The image columns of a DataFrame: columns with at least one non-missing value whose non-empty, non-missing
+    values are all image paths (strings containing an image file suffix such as ``.jpg`` or ``.png``; a substring
+    match, so URLs with query strings count) or PIL images."""
+    cols = []
+    for col in df.columns:
+        s = df[col].dropna()
+        s = s[[not (isinstance(v, str) and v == "") for v in s]]
+        if len(s) and all(_is_image_value(v) for v in s):
+            cols.append(col)
+    return cols

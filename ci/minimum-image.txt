@@ -1,0 +1,9 @@
+# The lowest versions of the dependencies with the image extra: the CI job minimum-versions installs exactly these.
+numpy==1.22.0
+pandas==1.5.0
+scipy==1.9.0
+scikit-learn==1.2.0
+pillow==9.1.0
+torch==2.3.0
+torchvision==0.18.0
+transformers==4.56.0

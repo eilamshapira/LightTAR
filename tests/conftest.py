@@ -1,5 +1,13 @@
+import os
+
 import numpy as np
+import pandas as pd
 import pytest
+
+ENCODER = os.environ.get("LIGHTTAR_TEST_ENCODER") == "1"
+needs_encoder = pytest.mark.skipif(not ENCODER, reason="uses e5-small; set LIGHTTAR_TEST_ENCODER=1")
+
+WORDS = ["great", "poor", "fast", "slow", "cheap", "broken", "solid", "excellent", "bad", "red", "blue", "box"]
 
 
 def make_layers(n=1500, d=96, n_layers=2, seed=0, latent=12):
@@ -37,3 +45,26 @@ def align(R, P):
     s = np.sign((R * P).sum(0))
     s[s == 0] = 1
     return float(np.abs(R - P * s).max())
+
+
+def table(n=160, seed=0):
+    """A review column (words and a price), a short title, a categorical and a numeric column, and a score that
+    the review's words decide."""
+    rng = np.random.RandomState(seed)
+    review = [" ".join(rng.choice(WORDS, 6)) + f" costs {rng.randint(5, 500)} dollars" for _ in range(n)]
+    good = np.array([t.count("great") + t.count("excellent") - t.count("poor") - t.count("bad") for t in review])
+    X = pd.DataFrame(
+        {
+            "review": review,
+            "title": [f"{t.split()[0]} {t.split()[1]} item {i}" for i, t in enumerate(review)],
+            "color": rng.choice(["red", "green", "blue"], n),
+            "stars": rng.rand(n),
+        }
+    )
+    return X, good
+
+
+def unit_rows(n, width=48, seed=0):
+    """Random L2-normalised rows, standing in for frozen sentence embeddings."""
+    m = np.random.default_rng(seed).standard_normal((n, width))
+    return (m / np.linalg.norm(m, axis=1, keepdims=True)).astype(np.float32)

@@ -5,21 +5,25 @@ build-backend = "hatchling.build"
 [project]
 name = "lighttar"
 dynamic = ["version"]
-description = "LightTAR: target-aware tabular features from frozen encoder layers, in closed form. A scikit-learn step for tabular models."
+description = "LightTAR: target-aware numeric features for the text and image columns of a table, from frozen encoders. A scikit-learn step for tabular models."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
-authors = [{ name = "Eilam Shapira", email = "eilamshapira@campus.technion.ac.il" }]
+authors = [
+    { name = "Eilam Shapira", email = "eilamshapira@campus.technion.ac.il" },
+    { name = "Dima Bshara" },
+]
 maintainers = [{ name = "Eilam Shapira", email = "eilamshapira@campus.technion.ac.il" }]
 keywords = [
-    "tabular", "text embeddings", "partial least squares", "feature extraction",
+    "tabular", "text embeddings", "image embeddings", "partial least squares", "feature extraction", "tf-idf",
     "in-context learning", "tabular foundation models", "scikit-learn",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
@@ -29,14 +33,20 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Typing :: Typed",
 ]
-dependencies = ["numpy>=1.22", "pandas>=1.5", "scikit-learn>=1.2"]
+# minimum versions: tested exactly (ci/minimum-text.txt, ci/minimum-image.txt; the CI job "minimum-versions")
+dependencies = [
+    "numpy>=1.22",
+    "pandas>=1.5",
+    "scipy>=1.9",
+    "scikit-learn>=1.2",
+    "torch>=2.1",
+    "transformers>=4.36",
+]
 
 [project.optional-dependencies]
-text = ["torch>=2.0", "transformers>=4.30"]
-image = ["torch>=2.0", "transformers>=4.56", "Pillow>=9"]
-gate = ["lightgbm>=4.0"]
-all = ["lighttar[text,image,gate]"]
-dev = ["lighttar[all]", "pytest>=7", "ruff>=0.6", "build>=1.2"]
+# the image encoder (DINOv3) needs transformers 4.56, which needs torch 2.3; the fast image processor needs Pillow 9.1
+image = ["pillow>=9.1", "torch>=2.3", "torchvision>=0.18", "transformers>=4.56"]
+dev = ["pytest>=7", "ruff>=0.6", "build>=1.2"]
 
 [project.urls]
 Homepage = "https://github.com/eilamshapira/LightTAR"
@@ -64,4 +74,4 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "B", "I", "UP"]
-ignore = []
+ignore = ["B905"]  # zip() without strict=: lengths are equal by construction

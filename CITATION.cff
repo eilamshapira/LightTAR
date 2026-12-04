@@ -1,0 +1,35 @@
+cff-version: 1.2.0
+message: "If you use lighttar, please cite the paper below."
+title: "lighttar: target-aware features for the text and image columns of a table, from frozen encoders"
+type: software
+version: 0.2.0
+date-released: 2026-12-04
+authors:
+  - family-names: Shapira
+    given-names: Eilam
+    email: eilamshapira@campus.technion.ac.il
+    affiliation: "Technion - Israel Institute of Technology"
+  - family-names: Bshara
+    given-names: Dima
+repository-code: "https://github.com/eilamshapira/LightTAR"
+license: MIT
+keywords:
+  - tabular learning
+  - text embeddings
+  - image embeddings
+  - tabular foundation models
+preferred-citation:
+  type: article
+  title: "LightTAR: Light and Fast Target-Aware Representations for Multimodal Tabular Learning"
+  authors:
+    - family-names: Shapira
+      given-names: Eilam
+    - family-names: Arazi
+      given-names: Alan
+    - family-names: Grunblat
+      given-names: Shoham
+    - family-names: Reichart
+      given-names: Roi
+  year: 2026
+  journal: "arXiv preprint arXiv:2611.17600"
+  url: "https://arxiv.org/abs/2611.17600"

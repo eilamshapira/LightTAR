@@ -1,8 +1,20 @@
+# Python
 __pycache__/
 *.py[cod]
 *.egg-info/
-.venv/
-.pytest_cache/
-.ruff_cache/
 build/
 dist/
+.venv*/
+venv/
+
+# Tools
+.pytest_cache/
+.ruff_cache/
+
+# OS
+.DS_Store
+
+# Secrets
+.env
+.env.*
+.pypirc

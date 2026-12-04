@@ -1,67 +1,69 @@
-"""The closed-form LightTAR projection on arrays of encoder states."""
+"""The closed-form supervised projection behind the ``pls`` part: deflated continuum-regression
+directions on standardized encoder states (PLS shrunk toward PCA)."""
 
 from __future__ import annotations
 
-from typing import Any
+import logging
 
 import numpy as np
-from sklearn.base import BaseEstimator, TransformerMixin
 
-Layers = Any  # an (n, d) or (n, L, d) array or tensor, or a list of (n, d_j) arrays
+logger = logging.getLogger(__name__)
+
 _EPS_SD = 1e-9  # columns with std below this are left unscaled
 _EPS_TT = 1e-12  # added to t't before dividing
-_BLOCK = 16384  # rows per block of the host Gram pass (bounds the float64 buffer)
-_BLOCK_DEV = 2048  # rows per float32 GEMM on a torch device (bounds float32 accumulation error)
+_BLOCK = 16384  # rows per block of the Gram pass (bounds the float64 buffer)
 _LANCZOS_TOL = 1e-10  # residual tolerance of the supervised-step Lanczos (relative to the top eigenvalue)
 _EPS_RANK = 1e-10  # a supervised direction with t't <= this * n * trace(G) has no variance left
 _REF_SEED = 20261023  # seed of the fixed reference vector that sets eigenvector signs
 
 
-def _is_tensor(a) -> bool:
-    return type(a).__module__.split(".")[0] == "torch"
+def _eigh(A: np.ndarray):
+    """``np.linalg.eigh`` with a fallback. LAPACK's default driver can raise "Eigenvalues did not
+    converge" on a finite matrix that decomposes fine elsewhere; numpy is always tried first, so the
+    result is numpy's wherever it works. On that failure scipy's ``evr``, then ``ev`` driver is tried.
+    A matrix with non-finite entries is an input problem and still raises."""
+    try:
+        return np.linalg.eigh(A)
+    except np.linalg.LinAlgError:
+        if not np.isfinite(A).all():
+            bad = int((~np.isfinite(A)).sum())
+            raise np.linalg.LinAlgError(
+                f"Eigenvalues did not converge: the {A.shape} matrix has {bad} non-finite entries"
+            ) from None
+        import scipy.linalg
+
+        last = None
+        for driver in ("evr", "ev"):
+            try:
+                out = scipy.linalg.eigh(A, driver=driver)
+            except Exception as e:  # noqa: BLE001
+                last = e
+                continue
+            logger.warning(
+                "numpy eigh failed on a finite %s matrix (max |a| %.3g); scipy driver %s succeeded",
+                A.shape,
+                float(np.abs(A).max()),
+                driver,
+            )
+            return out
+        raise np.linalg.LinAlgError(f"Eigenvalues did not converge (numpy, scipy evr and ev): {last}") from None
 
 
-def _on_device(X) -> bool:
-    """True when X (or its first layer) is a torch tensor on a non-CPU device."""
-    first = X[0] if isinstance(X, (list, tuple)) and len(X) else X
-    return _is_tensor(first) and first.device.type != "cpu"
-
-
-def _split_layers(X: Layers, as_numpy: bool) -> tuple[list, list[int]]:
+def _split_layers(X) -> tuple[list, list[int]]:
     """``(n, d)``, ``(n, L, d)`` or a list of ``(n, d_j)`` -> list of 2-D layers (views), dims."""
     if isinstance(X, (list, tuple)):
-        mats = list(X)
+        mats = [np.asarray(m) for m in X]
     else:
-        if not _is_tensor(X):
-            X = np.asarray(X)
+        X = np.asarray(X)
         if X.ndim == 3:
             mats = [X[:, j, :] for j in range(X.shape[1])]
         elif X.ndim == 2:
             mats = [X]
         else:
             raise ValueError(f"expected a 2-D or 3-D array, got shape {tuple(X.shape)}")
-    if as_numpy:
-        mats = [m.detach().cpu().numpy() if _is_tensor(m) else np.asarray(m) for m in mats]
-    elif not all(_is_tensor(m) for m in mats):
-        import torch
-
-        dev = next(m.device for m in mats if _is_tensor(m))
-        mats = [m if _is_tensor(m) else torch.as_tensor(np.asarray(m), device=dev) for m in mats]
     if any(m.ndim != 2 or len(m) != len(mats[0]) for m in mats):
         raise ValueError("every layer must be a 2-D array with the same number of rows")
     return mats, [int(m.shape[1]) for m in mats]
-
-
-def is_classification_target(y) -> bool:
-    """Classification iff y is non-numeric, or numeric with integral values and at most 20 distinct values."""
-    if getattr(getattr(y, "dtype", None), "name", "") == "category":
-        return True
-    a = np.asarray(y)
-    if a.dtype.kind not in "iuf":
-        return True
-    if not np.all(np.isfinite(a)) or not np.all(a == np.round(a)):
-        return False
-    return len(np.unique(a)) <= 20
 
 
 def raw_target(y, classification: bool) -> tuple[np.ndarray, np.ndarray | None]:
@@ -120,7 +122,7 @@ def _top_eigvec_lanczos(matvec, v0: np.ndarray, tol: float, k: int = 64, check_e
             if last or j % check_every == 0:
                 Qm, MQm = Q[:, :j], MQ[:, :j]
                 H = Qm.T @ MQm
-                theta, Sv = np.linalg.eigh((H + H.T) / 2)
+                theta, Sv = _eigh((H + H.T) / 2)
                 u, Mu = Qm @ Sv[:, -1], MQm @ Sv[:, -1]
                 nu = np.linalg.norm(u) or 1.0  # zero only for a zero operator
                 u, Mu = u / nu, Mu / nu
@@ -134,7 +136,7 @@ def _top_eigvec_lanczos(matvec, v0: np.ndarray, tol: float, k: int = 64, check_e
 def _finish_moments(mu, G, S, n, symmetric: bool = False):
     """Scale the centered moments to correlations: G / (n sd sd'), S / (n sd)."""
     if not symmetric:
-        G = (G + G.T) / 2  # GEMM-based Gram matrices are not exactly symmetric
+        G = (G + G.T) / 2
     sd = np.sqrt(np.maximum(np.diag(G) / n, 0.0))
     sd = np.where(sd > _EPS_SD, sd, 1.0)
     inv = 1.0 / (np.sqrt(n) * sd)
@@ -179,90 +181,38 @@ def _host_moments(mats: list, Y: np.ndarray):
     return _finish_moments(mu, G, S, n, symmetric=True)
 
 
-def _torch_moments(mats: list, Y: np.ndarray):
-    """The moments on the tensors' device: float32 GEMMs (TF32 off) on row blocks of
-    ``[X - mu32 | 1 | Y]``, accumulated in float64; returns the D x D results on the host."""
-    import torch
-
-    dev = mats[0].device
-    n = len(mats[0])
-    f32 = [m if m.dtype == torch.float32 else m.to(torch.float32) for m in mats]
-    tot = torch.zeros(sum(m.shape[1] for m in f32), dtype=torch.float64, device=dev)
-    for s in range(0, n, _BLOCK_DEV):
-        tot += torch.cat([m[s : s + _BLOCK_DEV].sum(0) for m in f32]).to(torch.float64)
-    mu64 = tot / n
-    mu = mu64.to(torch.float32)
-    D = int(mu.numel())
-    Yt = torch.as_tensor(np.asarray(Y, dtype=np.float32), device=dev)
-    A = torch.zeros((D + 1 + Yt.shape[1],) * 2, dtype=torch.float64, device=dev)
-    ones = torch.ones((min(_BLOCK_DEV, n), 1), dtype=torch.float32, device=dev)
-    tf32 = torch.backends.cuda.matmul.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = False
-    try:
-        for s in range(0, n, _BLOCK_DEV):
-            e = min(s + _BLOCK_DEV, n)
-            Xb = torch.cat([m[s:e] for m in f32] + [ones[: e - s], Yt[s:e]], 1)
-            Xb[:, :D] -= mu
-            A += (Xb.T @ Xb).to(torch.float64)
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = tf32
-    A = A.cpu().numpy()
-    G, csum, S = A[:D, :D].copy(), A[:D, D].copy(), A[:D, D + 1 :].copy()
-    mu_np = mu64.cpu().numpy()
-    d = mu_np - mu.cpu().numpy().astype(np.float64)  # the blocks were centered at the float32 mean
-    G -= np.outer(csum, d) + np.outer(d, csum) - n * np.outer(d, d)
-    S -= np.outer(d, np.asarray(Y, dtype=np.float64).sum(0))
-    return _finish_moments(mu_np, G, S, n)
-
-
-class LightTARProjection(BaseEstimator, TransformerMixin):
-    """Target-aware features from frozen encoder layers, in closed form.
+class LightTARProjection:
+    """Supervised directions from frozen encoder layers, in closed form.
 
     The output has ``n_anchor_ + n_supervised_`` float32 columns: the top principal components of the
-    standardized first layer, then ``n_supervised`` deflated continuum-regression directions on the
-    standardized concatenation of all layers (each the top eigenvector of ``Sxy Sxy' + gamma Sxx``
-    with ``gamma = m / n``, mapped out of sample by the PLS rotation). Inputs are an ``(n, d)`` or
-    ``(n, L, d)`` array, or a list of ``(n, d_j)`` arrays; torch tensors on a GPU are processed on
-    that device. On ``n`` training rows both ranks are capped at ``n - 1``, and the supervised
-    steps stop when the deflated states have no variance left; ``n_anchor_`` and ``n_supervised_`` are
-    the fitted counts (the parameters when ``n`` exceeds both).
-
-    Parameters
-    ----------
-    n_anchor : int, default 30
-        Unsupervised anchor dimensions.
-    n_supervised : int, default 5
-        Supervised dimensions.
-    m : float, default 60.0
-        Shrinkage toward the anchor, ``gamma = m / n_train``; ``m=0`` is plain PLS.
-    task : {"auto", "classification", "regression"}, default "auto"
-        How y becomes the target block (one-hot or value).
+    standardized first layer (none by default), then ``n_supervised`` deflated continuum-regression
+    directions on the standardized concatenation of all layers (each the top eigenvector of
+    ``Sxy Sxy' + gamma Sxx`` with ``gamma = m / n``, mapped out of sample by the PLS rotation). Inputs are
+    an ``(n, d)`` or ``(n, L, d)`` array, or a list of ``(n, d_j)`` arrays. On ``n`` training rows both
+    ranks are capped at ``n - 1``, and the supervised steps stop when the deflated states have no variance
+    left; ``n_anchor_`` and ``n_supervised_`` are the fitted counts.
     """
 
-    def __init__(self, n_anchor: int = 30, n_supervised: int = 5, m: float = 60.0, task: str = "auto"):
+    def __init__(self, n_anchor: int = 0, n_supervised: int = 5, m: float = 60.0, task: str = "classification"):
+        if task not in ("classification", "regression"):
+            raise ValueError("task must be 'classification' or 'regression'")
         self.n_anchor = n_anchor
         self.n_supervised = n_supervised
         self.m = m
         self.task = task
 
-    def fit(self, X: Layers, y) -> LightTARProjection:
+    def fit(self, X, y) -> LightTARProjection:
         """Fit on the training rows."""
-        if self.task not in ("auto", "classification", "regression"):
-            raise ValueError("task must be 'auto', 'classification' or 'regression'")
-        if self.task == "auto":
-            self.is_classification_ = bool(is_classification_target(y))
-        else:
-            self.is_classification_ = self.task == "classification"
+        self.is_classification_ = self.task == "classification"
         Y, self.classes_ = target_matrix(y, self.is_classification_)
-        device = _on_device(X)
-        mats, dims = _split_layers(X, as_numpy=not device)
+        mats, dims = _split_layers(X)
         n, D = len(mats[0]), sum(dims)
         if len(Y) != n:
             raise ValueError(f"X has {n} rows but y has {len(Y)}")
         if not 0 <= self.n_anchor <= dims[0] or not 0 <= self.n_supervised <= D:
             raise ValueError("n_anchor / n_supervised larger than the input dimension")
         self.gamma_ = float(self.m) / n
-        mu, sd, G, S = _torch_moments(mats, Y) if device else _host_moments(mats, Y)
+        mu, sd, G, S = _host_moments(mats, Y)
         self._fit_small(G, S, n, D, dims, mu, sd)
         return self
 
@@ -294,9 +244,10 @@ class LightTARProjection(BaseEstimator, TransformerMixin):
         matrix is applied as an operator, ``G_k v = G v - A (c * (A' v))``. Ranks are capped at ``n - 1``,
         and a direction with (numerically) no variance left ends the deflation."""
         self.n_anchor_ = min(self.n_anchor, max(n - 1, 0))
-        V = np.linalg.eigh(G[: dims[0], : dims[0]])[1][:, ::-1][:, : self.n_anchor_]
         A = np.zeros((D, self.n_anchor_))
-        A[: dims[0]] = _ref_sign(V)
+        if self.n_anchor_:
+            V = _eigh(G[: dims[0], : dims[0]])[1][:, ::-1][:, : self.n_anchor_]
+            A[: dims[0]] = _ref_sign(V)
         gam = self.gamma_
         r = np.random.default_rng(0).standard_normal(D)  # fixed Lanczos start
         Ws, Ps, avs, cs = [], [], [], []
@@ -314,7 +265,7 @@ class LightTARProjection(BaseEstimator, TransformerMixin):
             w, ok = _top_eigvec_lanczos(Mop, Mop(r), tol=_LANCZOS_TOL)
             if not ok:  # not converged: full eigendecomposition
                 Gk = G if Ak is None else G - (Ak * ck) @ Ak.T
-                w = np.linalg.eigh(S @ S.T + gam * Gk)[1][:, -1]
+                w = _eigh(S @ S.T + gam * Gk)[1][:, -1]
             w = _ref_sign(w[:, None])[:, 0]
             a = n * Gop(w)
             b = n * (S.T @ w)
@@ -340,65 +291,20 @@ class LightTARProjection(BaseEstimator, TransformerMixin):
         self.components_ = np.concatenate([A, R], axis=1)  # standardized X -> features
         self.layer_dims_ = dims
         self.n_features_in_ = D
-        self._dev_cache = {}
 
-    def transform(self, X: Layers) -> np.ndarray:
-        """Project rows; returns an ``(n, n_anchor_ + n_supervised_)`` float32 numpy array."""
+    def transform(self, X) -> np.ndarray:
+        """Project rows; returns an ``(n, n_anchor_ + n_supervised_)`` float32 array."""
         if not hasattr(self, "components_"):
             raise RuntimeError("LightTARProjection is not fitted; call fit first")
-        device = _on_device(X)
-        mats, dims = _split_layers(X, as_numpy=not device)
+        mats, dims = _split_layers(X)
         if list(dims) != list(self.layer_dims_):
             raise ValueError(f"layer dims {dims} differ from fit {self.layer_dims_}")
-        Z = self._transform_torch(mats) if device else self._transform_host(mats)
-        return Z.astype(np.float32, copy=False)
-
-    def _coef(self, dtype) -> tuple[np.ndarray, np.ndarray]:
-        """``Z = X @ C - off`` with ``C = components / scale`` and ``off = mean @ C``."""
-        C = self.components_ / self.scale_[:, None]
-        return np.ascontiguousarray(C, dtype=dtype), (self.mean_ @ C).astype(dtype)
-
-    def _transform_host(self, mats: list) -> np.ndarray:
         dt = np.float32 if all(m.dtype == np.float32 for m in mats) else np.float64
-        cache = self.__dict__.setdefault("_dev_cache", {})
-        if ("host", dt) not in cache:
-            cache[("host", dt)] = self._coef(dt)
-        C, off = cache[("host", dt)]
+        C = self.components_ / self.scale_[:, None]  # Z = X @ C - mean @ C
+        C, off = np.ascontiguousarray(C, dtype=dt), (self.mean_ @ C).astype(dt)
         offs = np.cumsum([0] + list(self.layer_dims_))
         Z = mats[0].astype(dt, copy=False) @ C[offs[0] : offs[1]]
         for j in range(1, len(mats)):
             Z += mats[j].astype(dt, copy=False) @ C[offs[j] : offs[j + 1]]
         Z -= off
-        return Z
-
-    def _transform_torch(self, mats: list) -> np.ndarray:
-        import torch
-
-        dev = mats[0].device
-        tdt = torch.float32 if all(m.dtype == torch.float32 for m in mats) else torch.float64
-        cache = self.__dict__.setdefault("_dev_cache", {})
-        key = (str(dev), str(tdt))
-        if key not in cache:
-            C, off = self._coef(np.float32 if tdt == torch.float32 else np.float64)
-            cache[key] = (torch.as_tensor(C, device=dev), torch.as_tensor(off, device=dev))
-        C, off = cache[key]
-        offs = np.cumsum([0] + list(self.layer_dims_))
-        tf32 = torch.backends.cuda.matmul.allow_tf32
-        torch.backends.cuda.matmul.allow_tf32 = False
-        try:
-            Z = mats[0].to(tdt) @ C[offs[0] : offs[1]]
-            for j in range(1, len(mats)):
-                Z += mats[j].to(tdt) @ C[offs[j] : offs[j + 1]]
-            Z -= off
-        finally:
-            torch.backends.cuda.matmul.allow_tf32 = tf32
-        return Z.cpu().numpy()
-
-    def get_feature_names_out(self, input_features=None) -> np.ndarray:
-        k = self.components_.shape[1] if hasattr(self, "components_") else self.n_anchor + self.n_supervised
-        return np.array([f"lt{i}" for i in range(k)], dtype=object)
-
-    def __getstate__(self):
-        state = dict(super().__getstate__())
-        state.pop("_dev_cache", None)  # device copies of the coefficients are rebuilt lazily
-        return state
+        return Z.astype(np.float32, copy=False)

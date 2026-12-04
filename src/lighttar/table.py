@@ -1,416 +1,294 @@
-"""LightTAR and GatedLightTAR: the DataFrame steps (scikit-learn API)."""
+"""LightTAR: a scikit-learn transformer that replaces the text and image columns of a DataFrame with numeric
+features."""
 
 from __future__ import annotations
 
-import os
-from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
 
-from ._columns import column_texts, detect_text_columns
-from ._gate import (
-    BASELINE,
-    CANDIDATE,
-    FrozenPCA,
-    GateResult,
-    check_gate_params,
-    inner_splits,
-    make_gate_model,
-    prepare_column,
-    run_gate,
-)
-from .core import LightTARProjection, _is_tensor, is_classification_target
-from .encoder import LayerEncoder
-from .image import ImageLayerEncoder
+from ._columns import detect_image_columns, detect_text_columns
+
+MODEL_NAME = "intfloat/e5-small-v2"
+IMAGE_MODEL_NAME = "facebook/dinov3-vits16-pretrain-lvd1689m"
+SEED = 42
+_PARTS = ("lexical", "neighbors", "numeracy", "attention", "pls")
+_IMAGE_PARTS = ("neighbors", "attention", "pls")
+_SHORT = {"lex": "lexical", "nbr": "neighbors", "num": "numeracy", "attn": "attention", "pls": "pls"}
 
 
-def _folds(n: int, k: int, y, classification: bool, seed: int) -> np.ndarray:
-    """Shuffled k-fold labels; stratified (round-robin within class) for classification."""
-    rng = np.random.default_rng(seed)
-    fold = np.empty(n, dtype=int)
-    if classification:
-        _, inv = np.unique(np.asarray(y).astype(str), return_inverse=True)
-        start = 0
-        for c in rng.permutation(inv.max() + 1):
-            idx = rng.permutation(np.flatnonzero(inv == c))
-            fold[idx] = (start + np.arange(len(idx))) % k
-            start += len(idx)
-    else:
-        fold[rng.permutation(n)] = np.arange(n) % k
-    return fold
+def _output_name(owner: str, feature: str) -> str:
+    """'lex:__all__#0' -> '<owner>__lexical_0'; 'nbr:__all__#0' -> '<owner>__neighbors_all_0'; a PLS block is named
+    after its own text column ('pls:title#0' -> 'title__pls_0') whichever frame holds it."""
+    block, j = feature.split("#", 1)
+    group, view = block.split(":", 1)
+    if group == "pls":
+        return f"{view}__pls_{j}"
+    tag = _SHORT[group] + ("_all" if group == "nbr" and view == "__all__" else "")
+    return f"{owner}__{tag}_{j}"
 
 
-def _rows(H, mask: np.ndarray):
-    """Boolean row selection for numpy arrays and torch tensors alike."""
-    if _is_tensor(H):
-        import torch
-
-        return H[torch.from_numpy(np.flatnonzero(mask)).to(H.device)]
-    return H[mask]
-
-
-def _make_projection(n_anchor: int, n_supervised: int, m: float, classification: bool) -> LightTARProjection:
-    """The per-column head of ``LightTAR``."""
-    task = "classification" if classification else "regression"
-    return LightTARProjection(n_anchor=n_anchor, n_supervised=n_supervised, m=m, task=task)
+def _featurize(featurizer, rows, need: bool, n_rows: int, y=None) -> dict:
+    """{column: DataFrame} of one featurizer: its out-of-fold features of the training rows (y given) or its features
+    of new rows; with none of its parts on, only the encoder pass that adds the missing embeddings, and empty frames."""
+    if not featurizer.parts:
+        featurizer.encode(rows, need_embeddings=need)
+        return {col: pd.DataFrame(np.zeros((n_rows, 0))) for col in rows.columns}
+    if y is not None:
+        return featurizer.fit_transform(rows, y, need_embeddings=need)
+    return featurizer.transform(rows, need_embeddings=need)
 
 
-class LightTAR(BaseEstimator, TransformerMixin):
-    """Replace the text columns of a DataFrame by LightTAR features from a frozen encoder.
+class LightTAR(TransformerMixin, BaseEstimator):
+    """Replaces each text column with the PCA of its frozen sentence embedding and the features of the switched-on
+    groups, and each image column with the PCA of its frozen image embedding and the features of the switched-on
+    groups that read an encoder (neighbors, attention, pls). Other columns pass through unchanged. Text and image
+    columns are fitted separately: the features of one kind do not depend on the columns of the other.
 
-    Each selected column becomes up to ``n_anchor + n_supervised`` float32 columns ``{col}__lt_{i}`` in place;
-    the other columns pass through unchanged. Missing values are encoded as "Unknown Value", the task
-    (classification or regression) is detected from y, and with several columns the projection of one
-    column is fitted while the next is encoded.
+    ``fit_transform(X, y)`` gives the training rows out-of-fold features (each row's features come from parts fitted
+    without its label); ``transform(X)`` gives new rows the features of the parts fitted on all training rows. With
+    every group switched off the output is the PCA of each column's embedding only.
 
     Parameters
     ----------
-    columns : "auto" or list of str, default "auto"
-        The columns to replace; "auto" uses ``detect_text_columns``. Image columns are passed
-        explicitly, e.g. ``columns=detect_image_columns(df)`` with an ``ImageLayerEncoder``.
-    encoder : str, LayerEncoder, ImageLayerEncoder, object or None, default "intfloat/e5-small-v2"
-        A text model name, a configured encoder (any object with ``encode(values, column)`` returning
-        ``(n, n_layers, dim)`` states), or ``None`` to pass ``layer_states`` to fit and transform.
-    layers : sequence of int, float or str, default (1.0, 0.5)
-        Encoder layers when ``encoder`` is a model name (see ``LayerEncoder``).
-    n_anchor : int, default 30
-        Unsupervised anchor dimensions per column.
-    n_supervised : int, default 5
-        Supervised dimensions per column.
-    m : float, default 60.0
-        Shrinkage toward the anchor (see ``LightTARProjection``).
-    cv : int or None, default None
-        None fits on the training rows and transforms them with that fit. With ``k``, ``fit_transform``
-        returns out-of-fold features for the training rows (k folds, stratified for classification);
-        ``transform`` always uses the fit on all training rows.
+    columns : list of str or None, default None
+        The text and image columns. None finds them when fitting: the image columns with ``detect_image_columns``,
+        the text columns with ``detect_text_columns`` among the others. A listed column is an image column when
+        ``detect_image_columns`` finds it, else a text column.
+    lexical, neighbors, numeracy, attention, pls : bool, default True
+        The feature groups (see the README). Image columns get neighbors, attention and pls.
+    n_pca : int, default 30
+        PCA components of each column's frozen embedding (0: none).
+    task : {"auto", "classification", "regression"}, default "auto"
+        "auto": float targets are regression, any other target is classification.
+    attention_layer : int, default 8
+        The encoder layer the attention reads, in the text and in the image encoder (at least 6 when ``pls`` is on).
+    neighbors_k : "cbrt" or int, default "cbrt"
+        Neighbours per row: the cube root of the training rows, or a fixed number.
+    model_name : str, default "intfloat/e5-small-v2"
+        The frozen text encoder (a Hugging Face checkpoint).
+    image_model_name : str, default "facebook/dinov3-vits16-pretrain-lvd1689m"
+        The frozen image encoder (a Hugging Face vision checkpoint with an image processor).
+    image_folder : str or None, default None
+        The folder that image paths are joined to (None: the paths are used as they are).
     device : str or None, default None
-        Encoder device when ``encoder`` is a model name.
-    batch_size : int, default 32
-        Encoder batch size when ``encoder`` is a model name.
-    random_state : int, default 0
-        Seed of the ``cv`` folds.
-    verbose : bool, default False
-        Print a line per encoded column.
+        The torch device; None takes a GPU when one is available.
+    random_state : int, default 42
+        Seed of the folds, the PCA and the attention.
+    parallel : bool, default True
+        Run independent parts at the same time; False runs them one after the other (the same columns).
     """
 
     def __init__(
         self,
-        columns: str | Sequence[str] = "auto",
-        encoder: Any = "intfloat/e5-small-v2",
-        layers: Sequence = (1.0, 0.5),
-        n_anchor: int = 30,
-        n_supervised: int = 5,
-        m: float = 60.0,
-        cv: int | None = None,
+        columns: Sequence[str] | None = None,
+        lexical: bool = True,
+        neighbors: bool = True,
+        numeracy: bool = True,
+        attention: bool = True,
+        pls: bool = True,
+        n_pca: int = 30,
+        task: str = "auto",
+        attention_layer: int = 8,
+        neighbors_k: Any = "cbrt",
+        model_name: str = MODEL_NAME,
         device: str | None = None,
-        batch_size: int = 32,
-        random_state: int = 0,
-        verbose: bool = False,
+        random_state: int = SEED,
+        parallel: bool = True,
+        image_model_name: str = IMAGE_MODEL_NAME,
+        image_folder: str | None = None,
     ):
         self.columns = columns
-        self.encoder = encoder
-        self.layers = layers
-        self.n_anchor = n_anchor
-        self.n_supervised = n_supervised
-        self.m = m
-        self.cv = cv
+        self.lexical = lexical
+        self.neighbors = neighbors
+        self.numeracy = numeracy
+        self.attention = attention
+        self.pls = pls
+        self.n_pca = n_pca
+        self.task = task
+        self.attention_layer = attention_layer
+        self.neighbors_k = neighbors_k
+        self.model_name = model_name
         self.device = device
-        self.batch_size = batch_size
         self.random_state = random_state
-        self.verbose = verbose
+        self.parallel = parallel
+        self.image_model_name = image_model_name
+        self.image_folder = image_folder
 
-    def _frame(self, X) -> pd.DataFrame:
-        if isinstance(X, pd.DataFrame):
-            return X
-        X = np.asarray(X, dtype=object)
-        names = getattr(self, "feature_names_in_", None)
-        cols = list(names) if names is not None else [f"x{i}" for i in range(X.shape[1])]
-        return pd.DataFrame(X, columns=cols)
-
-    def _get_encoder(self):
-        if getattr(self, "_encoder", None) is None:
-            if isinstance(self.encoder, str):
-                self._encoder = LayerEncoder(
-                    self.encoder, layers=self.layers, batch_size=self.batch_size, device=self.device
-                )
-            elif hasattr(self.encoder, "encode"):
-                self._encoder = self.encoder
-            else:
-                raise ValueError("encoder=None: pass layer_states for every column")
-        return self._encoder
-
-    def _states(self, df, col, layer_states, prepared=None):
-        """Encoder states of one column: from ``layer_states``, or encoded (kept on the GPU if the encoder
-        runs there)."""
-        if layer_states is not None and col in layer_states:
-            H = layer_states[col]
-            H = H if _is_tensor(H) else np.asarray(H)
-            if len(H) != len(df):
-                raise ValueError(f"layer_states[{col!r}] has {len(H)} rows, X has {len(df)}")
-            return H
-        if self.verbose:
-            print(f"[lighttar] encoding column {col!r} ({len(df)} rows)", flush=True)
-        enc = self._get_encoder()
-        if isinstance(enc, ImageLayerEncoder):
-            enc._ready()
-            out = "torch" if str(enc.device_).startswith("cuda") else "numpy"
-            return enc.encode(df[col].tolist(), column=str(col), output=out)
-        texts = column_texts(df[col])
-        if isinstance(enc, LayerEncoder):
-            enc._ready()
-            out = "torch" if str(enc.device_).startswith("cuda") else "numpy"
-            return enc.encode(texts, column=str(col), output=out, prepared=prepared)
-        return enc.encode(texts, column=str(col))
-
-    def _iter_states(self, df, cols, layer_states):
-        """Yield (col, states) in order; with a LayerEncoder, column j+1 is tokenized in a thread while
-        column j runs on the device."""
-        todo = [c for c in cols if layer_states is None or c not in layer_states]
-        enc = self._get_encoder() if len(todo) > 1 else None
-        if not isinstance(enc, LayerEncoder):
-            for col in cols:
-                yield col, self._states(df, col, layer_states)
-            return
-        enc._ready()
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            futs = {}
-            nxt = iter(todo)
-            first = next(nxt, None)
-            futs[first] = pool.submit(enc.prepare, column_texts(df[first]), str(first))
-            for col in cols:
-                if col not in futs:
-                    yield col, self._states(df, col, layer_states)
-                    continue
-                c2 = next(nxt, None)
-                if c2 is not None:
-                    futs[c2] = pool.submit(enc.prepare, column_texts(df[c2]), str(c2))
-                yield col, self._states(df, col, layer_states, prepared=futs.pop(col).result())
-
-    def _assemble(self, df, blocks: Mapping[str, np.ndarray]) -> pd.DataFrame:
-        parts = []
-        for col in df.columns:
-            if col in blocks:
-                Z = blocks[col]
-                parts.append(pd.DataFrame(Z, index=df.index, columns=self._col_names(col, Z.shape[1])))
-            else:
-                parts.append(df[[col]])
-        return pd.concat(parts, axis=1) if parts else pd.DataFrame(index=df.index)
-
-    def _setup(self, X, y):
-        df = self._frame(X)
-        self.feature_names_in_ = np.asarray(df.columns, dtype=object)
-        self.n_features_in_ = df.shape[1]
-        if isinstance(self.columns, str):
-            if self.columns != "auto":
-                raise ValueError("columns must be 'auto' or a list of column names")
-            cols = detect_text_columns(df)
-        else:
-            cols = list(self.columns)
-            missing = [c for c in cols if c not in df.columns]
-            if missing:
-                raise ValueError(f"columns not in X: {missing}")
-        self.text_columns_ = cols
-        y = np.asarray(y)
-        if len(y) != len(df):
-            raise ValueError(f"X has {len(df)} rows but y has {len(y)}")
-        self.is_classification_ = is_classification_target(y)
-        self._encoder = None
-        return df, y
-
-    def fit(self, X, y, layer_states: Mapping[str, Any] | None = None) -> LightTAR:
-        """Fit one projection per selected column. ``layer_states`` maps a column to precomputed
-        ``(n, n_layers, dim)`` encoder states, which skips encoding it."""
-        self._fit(X, y, layer_states, return_train=False)
+    def fit(self, X: pd.DataFrame, y, embeddings: Mapping[str, Any] | None = None) -> LightTAR:
+        self.fit_transform(X, y, embeddings=embeddings)
         return self
 
-    def fit_transform(self, X, y=None, layer_states: Mapping[str, Any] | None = None) -> pd.DataFrame:
-        """Fit and return the training features (out-of-fold with ``cv``)."""
+    def fit_transform(self, X: pd.DataFrame, y=None, embeddings: Mapping[str, Any] | None = None) -> pd.DataFrame:
+        """Fit on the training rows and return their out-of-fold features. ``embeddings``: optional precomputed frozen
+        embeddings, ``{column: (n_rows, width) array}``, one row per row of X: for a text column its sentence embedding
+        (L2-normalised), for an image column the CLS token of the image encoder's last layer (before its final layer
+        norm)."""
+        from sklearn.decomposition import PCA
+        from sklearn.pipeline import make_pipeline
+        from sklearn.preprocessing import StandardScaler
+
+        from ._featurizer import Featurizer
+
         if y is None:
-            raise ValueError("LightTAR is supervised: y is required")
-        return self._fit(X, y, layer_states, return_train=True)
+            raise ValueError("LightTAR needs the training labels")
+        if not isinstance(X, pd.DataFrame):
+            raise TypeError("X must be a pandas DataFrame")
+        if len(X) != len(y):
+            raise ValueError(f"X has {len(X)} rows but y has {len(y)}")
+        text_columns, image_columns = self._find_columns(X)
+        if not text_columns and not image_columns:
+            raise ValueError("no text or image columns: none were found in X; pass columns=[...]")
+        self.text_columns_ = sorted(text_columns, key=str)
+        self.image_columns_ = sorted(image_columns, key=str)
+        self.columns_ = self.text_columns_ + self.image_columns_
+        self._check_frame(X)
+        self.is_classification_ = self._is_classification(y)
+        self.parts_ = tuple(p for p in _PARTS if getattr(self, p))
+        self.image_parts_ = tuple(p for p in self.parts_ if p in _IMAGE_PARTS)
+        if self.neighbors_k != "cbrt" and not (
+            isinstance(self.neighbors_k, (int, np.integer)) and self.neighbors_k > 0
+        ):
+            raise ValueError('neighbors_k must be "cbrt" or a positive integer')
+        kw = dict(attention_layer=self.attention_layer, neighbors_k=self.neighbors_k, parallel=self.parallel)
+        self.featurizer_ = Featurizer(
+            self.text_columns_,
+            self.parts_,
+            self.is_classification_,
+            self.model_name,
+            self.device,
+            self.random_state,
+            **kw,
+        )
+        self.image_featurizer_ = None
+        if self.image_columns_:
+            self.image_featurizer_ = Featurizer(
+                self.image_columns_,
+                self.image_parts_,
+                self.is_classification_,
+                self.image_model_name,
+                self.device,
+                self.random_state,
+                image=True,
+                **kw,
+            )
+        rows, need = self._rows(X, embeddings)
+        image_rows = self._image_rows(X, embeddings)
+        frames = {}
+        if self.text_columns_:
+            frames.update(_featurize(self.featurizer_, rows, need, len(X), y))
+        if self.image_columns_:
+            frames.update(_featurize(self.image_featurizer_, image_rows, need, len(X), y))
+        self.medians_ = {c: f.median() for c, f in frames.items()}
+        self.pca_ = {}
+        for col in self.columns_ if self.n_pca else ():
+            E = (rows if col in self.text_columns_ else image_rows).embeddings[col]
+            pca = PCA(n_components=min(self.n_pca, *E.shape), random_state=self.random_state)
+            self.pca_[col] = make_pipeline(StandardScaler(), pca).fit(E)
+        out = self._assemble(X, rows, frames, image_rows)
+        self.feature_names_out_ = np.array(out.columns, dtype=object)
+        return out
 
-    def _fit(self, X, y, layer_states, return_train):
-        df, y = self._setup(X, y)
-        cls = self.is_classification_
-        fold = _folds(len(df), int(self.cv), y, cls, self.random_state) if return_train and self.cv else None
-        cols = list(self.text_columns_)
-        with ThreadPoolExecutor(max_workers=1) as pool:  # one fit at a time; the main thread encodes
-            futs = [
-                (col, pool.submit(self._fit_column, H, y, fold, return_train))
-                for col, H in self._iter_states(df, cols, layer_states)
-            ]
-            results = {col: f.result() for col, f in futs}
-        self.models_ = {col: r[0] for col, r in results.items()}
-        return self._assemble(df, {col: r[1] for col, r in results.items()}) if return_train else None
-
-    def _head(self) -> LightTARProjection:
-        return _make_projection(self.n_anchor, self.n_supervised, self.m, self.is_classification_)
-
-    def _fit_column(self, H, y, fold, return_train) -> tuple:
-        """The fit (and the training features) of one column."""
-        model = self._head().fit(H, y)
-        if not return_train:
-            return model, None
-        if fold is None:
-            return model, model.transform(H)
-        a = model.n_anchor_
-        Z = np.zeros((len(y), a + model.n_supervised_), dtype=np.float32)
-        for f in range(int(self.cv)):
-            te = fold == f
-            fm = self._head().fit(_rows(H, ~te), y[~te])
-            Zf, af = fm.transform(_rows(H, te)), min(fm.n_anchor_, a)  # fewer rows: blocks may be narrower
-            Z[np.ix_(te, range(af))] = Zf[:, :af]
-            sf = min(fm.n_supervised_, model.n_supervised_)
-            Z[np.ix_(te, range(a, a + sf))] = Zf[:, fm.n_anchor_ : fm.n_anchor_ + sf]
-        return model, Z
-
-    def _width(self, col) -> int:
-        """Output columns of a replaced column."""
-        model = getattr(self, "models_", {}).get(col)
-        return model.components_.shape[1] if model is not None else self.n_anchor + self.n_supervised
-
-    def _col_names(self, col, k: int) -> list[str]:
-        return [f"{col}__lt_{i}" for i in range(k)]
-
-    def transform(self, X, layer_states: Mapping[str, Any] | None = None) -> pd.DataFrame:
-        """Replace the fitted columns by their features."""
-        if not hasattr(self, "models_"):
-            raise RuntimeError("LightTAR is not fitted; call fit first")
-        df = self._frame(X)
-        blocks = {
-            col: self.models_[col].transform(H)
-            for col, H in self._iter_states(df, list(self.text_columns_), layer_states)
-        }
-        return self._assemble(df, blocks)
+    def transform(self, X: pd.DataFrame, embeddings: Mapping[str, Any] | None = None) -> pd.DataFrame:
+        """Features of new rows from the parts fitted on all training rows."""
+        if not hasattr(self, "featurizer_"):
+            raise RuntimeError("LightTAR is not fitted; call fit or fit_transform first")
+        if not isinstance(X, pd.DataFrame):
+            raise TypeError("X must be a pandas DataFrame")
+        self._check_frame(X)
+        rows, need = self._rows(X, embeddings)
+        image_rows = self._image_rows(X, embeddings)
+        frames = {}
+        if self.text_columns_:
+            frames.update(_featurize(self.featurizer_, rows, need, len(X)))
+        if self.image_columns_:
+            frames.update(_featurize(self.image_featurizer_, image_rows, need, len(X)))
+        return self._assemble(X, rows, frames, image_rows)
 
     def get_feature_names_out(self, input_features=None) -> np.ndarray:
-        names = []
-        for col in self.feature_names_in_:
-            names += self._col_names(col, self._width(col)) if col in self.text_columns_ else [col]
-        return np.asarray(names, dtype=object)
+        return self.feature_names_out_
 
-    def __getstate__(self):
-        state = dict(super().__getstate__())
-        state.pop("_encoder", None)  # weights are reloaded on the next transform
-        return state
+    def diagnostics(self) -> dict:
+        """What the fit chose: the lexical ridge's alpha, the attention's out-of-fold metric, the PLS directions kept
+        per column, and how the parts ran; the image columns' under "image"."""
+        d = self.featurizer_.diagnostics() if self.parts_ and self.text_columns_ else {"parallel": bool(self.parallel)}
+        if self.image_columns_ and self.image_parts_:
+            d["image"] = self.image_featurizer_.diagnostics()
+        return d
 
+    # ------------------------------------------------------------------ helpers
+    def _find_columns(self, X: pd.DataFrame) -> tuple[list, list]:
+        """(text columns, image columns)."""
+        if self.columns is None:
+            image = detect_image_columns(X)
+            return [c for c in detect_text_columns(X.drop(columns=image)) if c not in image], image
+        columns = list(self.columns)
+        missing = [c for c in columns if c not in X.columns]
+        if missing:
+            raise KeyError(f"columns not in X: {missing}")
+        image = detect_image_columns(X[columns])
+        return [c for c in columns if c not in image], image
 
-class GatedLightTAR(LightTAR):
-    """LightTAR or the standard frozen pipeline, chosen once per fit by a majority vote over inner folds.
+    def _check_frame(self, X: pd.DataFrame) -> None:
+        missing = [c for c in self.columns_ if c not in X.columns]
+        if missing:
+            raise KeyError(f"columns not in X: {missing}")
 
-    The frozen pipeline replaces a column by a scikit-learn PCA-30 of the raw first layer (the encoder's
-    last layer by default). On each inner fold both arms are fitted on inner-train and ``gate_model`` is
-    scored on inner-val on each arm's table; LightTAR is kept iff it scores strictly higher on a strict
-    majority of the valid folds (or no fold is valid, with a warning). The decision covers all columns and
-    is ``gate_decision_`` (``"lighttar"`` or ``"frozen"``), next to ``gate_wins_``, ``gate_n_valid_``,
-    ``gate_k_eff_``, ``gate_scores_`` (``(K, 2)``, frozen then LightTAR, NaN for an invalid fold) and
-    ``gate_note_``. With ``"frozen"`` each column becomes ``{col}__frozen_0..29``, fitted on all training
-    rows (also with ``cv``: the PCA does not see y); with ``"lighttar"`` the output is that of ``LightTAR``.
-    The gate computes in float64 and shares the LightTAR moments across the inner folds.
+    def _is_classification(self, y) -> bool:
+        if self.task in ("classification", "regression"):
+            return self.task == "classification"
+        if self.task != "auto":
+            raise ValueError("task must be 'auto', 'classification' or 'regression'")
+        return not pd.api.types.is_float_dtype(pd.Series(np.asarray(y)))
 
-    Parameters
-    ----------
-    gate_model : "lightgbm" or estimator, default "lightgbm"
-        The proxy learner: a small fixed LightGBM (needs ``lighttar[gate]``), or any scikit-learn
-        estimator, cloned for every fold and arm.
-    gate_cv : int, default 5
-        Inner folds (stratified for classification, seeded by ``random_state``).
-    gate_scoring : callable or None, default None
-        ``scoring(y_true, y_pred) -> float``, higher is better; ``y_pred`` is ``predict_proba`` for
-        classification and ``predict`` for regression. None: AUC (binary, macro one-vs-rest for
-        multiclass) or R².
-    gate_features : {"all", "text"}, default "all"
-        "all": the proxy also sees the other columns, first, encoded per inner fold on inner-train
-        (numeric as float, others as categories with a missing-value category; LightGBM handles them
-        natively, other estimators get the codes, -1 for unseen); "text": only the text blocks of each arm.
-    n_jobs : int or None, default None
-        CPU threads of the gate (None: all cores). Its folds and arms run in parallel; ``n_jobs=1`` runs
-        everything sequentially on one thread (the paper's protocol); every value gives the same result.
-    **LightTAR parameters
-        ``columns``, ``encoder``, ``layers``, ``n_anchor``, ``n_supervised``, ``m``, ``cv``, ``device``,
-        ``batch_size``, ``random_state``, ``verbose``, as in ``LightTAR``.
-    """
+    def _rows(self, X: pd.DataFrame, embeddings: Mapping[str, Any] | None):
+        """(the rows' text cells with the given sentence embeddings, whether anything reads embeddings): the
+        featurizer's encoder pass adds the missing ones. Given embeddings are checked here, before any work."""
+        from . import _encoder as enc
+        from ._featurizer import Rows, needs_embeddings
 
-    def __init__(
-        self,
-        columns: str | Sequence[str] = "auto",
-        encoder: Any = "intfloat/e5-small-v2",
-        layers: Sequence = (1.0, 0.5),
-        n_anchor: int = 30,
-        n_supervised: int = 5,
-        m: float = 60.0,
-        cv: int | None = None,
-        device: str | None = None,
-        batch_size: int = 32,
-        random_state: int = 0,
-        verbose: bool = False,
-        *,
-        gate_model: Any = "lightgbm",
-        gate_cv: int = 5,
-        gate_scoring: Callable | None = None,
-        gate_features: str = "all",
-        n_jobs: int | None = None,
-    ):
-        lighttar = (columns, encoder, layers, n_anchor, n_supervised, m, cv, device, batch_size, random_state)
-        super().__init__(*lighttar, verbose)
-        self.gate_model = gate_model
-        self.gate_cv = gate_cv
-        self.gate_scoring = gate_scoring
-        self.gate_features = gate_features
-        self.n_jobs = n_jobs
+        rows = Rows(self.text_columns_, {col: enc.cell_texts(X, col) for col in self.text_columns_})
+        self._given(rows, X, embeddings)
+        return rows, bool(self.n_pca) or needs_embeddings(self.parts_)
 
-    def _setup(self, X, y):
-        check_gate_params(self.gate_features, self.gate_cv, self.n_jobs)
-        df, y = super()._setup(X, y)
-        self._gate_proto = make_gate_model(self.gate_model, self.is_classification_)
-        self._gate_splits = inner_splits(y, int(self.gate_cv), self.is_classification_, self.random_state)
-        return df, y
+    def _image_rows(self, X: pd.DataFrame, embeddings: Mapping[str, Any] | None):
+        """The image columns' rows: their image keys, distinct images and given embeddings (the CLS token of the
+        image encoder's last layer); the image featurizer's encoder pass adds the missing ones."""
+        from ._featurizer import Rows
 
-    def _fit(self, X, y, layer_states, return_train):
-        df, y = self._setup(X, y)
-        cols = list(self.text_columns_)
-        splits, k_eff, note = self._gate_splits if cols else ([], 0, "no columns to replace")
-        rest = [c for c in df.columns if c not in cols] if self.gate_features == "all" else []
-        n_jobs = int(self.n_jobs or os.cpu_count() or 1)
-        parallel = max(1, min(n_jobs, 2 * len(splits)))  # proxy fits run side by side, n_jobs // parallel threads each
-        with ThreadPoolExecutor(max_workers=parallel) as pool:  # columns are prepared while the next is encoded
-            states, preps = {}, {}
-            for col, H in self._iter_states(df, cols, layer_states):
-                states[col] = H
-                preps[col] = pool.submit(prepare_column, H, y, self.is_classification_) if splits else None
-            gate = (self._gate_proto, self.is_classification_, self.gate_scoring, self._head, k_eff, note)
-            frame = df[[c for c in df.columns if c in cols or c in rest]]
-            if cols:
-                res = run_gate(pool, max(1, n_jobs // parallel), preps, frame, y, splits, *gate)
-            else:  # nothing to replace: both arms are the same table, and ties go to the frozen arm
-                res = GateResult(BASELINE, 0, 0, 0, note, np.empty((0, 2)))
-        self.gate_decision_, self.gate_wins_, self.gate_n_valid_ = res.decision, res.wins, res.n_valid
-        self.gate_k_eff_, self.gate_scores_, self.gate_note_ = res.k_eff, res.scores, res.note
-        del self._gate_proto, self._gate_splits, preps
-        if res.decision == CANDIDATE:
-            cv = int(self.cv) if return_train and self.cv else 0
-            fold = _folds(len(df), cv, y, self.is_classification_, self.random_state) if cv else None
-            results = {c: self._fit_column(states[c], y, fold, return_train) for c in cols}
-        else:
-            fitted = {c: FrozenPCA().fit(states[c]) for c in cols}
-            results = {c: (fz, fz.transform(states[c]) if return_train else None) for c, fz in fitted.items()}
-        self.models_ = {c: r[0] for c, r in results.items()}
-        return self._assemble(df, {c: r[1] for c, r in results.items()}) if return_train else None
+        rows = Rows(self.image_columns_, {})
+        if self.image_columns_:
+            from . import _image as img
 
-    def _width(self, col) -> int:
-        model = getattr(self, "models_", {}).get(col)
-        return model.n_components_ if isinstance(model, FrozenPCA) else super()._width(col)
+            for col in self.image_columns_:
+                values = X[col].tolist()
+                rows.images[col] = img.unique_images(values, self.image_folder, str(col))
+                rows.texts[col] = [str(v) for v in values]
+            self._given(rows, X, embeddings)
+        return rows
 
-    def _col_names(self, col, k: int) -> list[str]:
-        frozen = getattr(self, "gate_decision_", CANDIDATE) != CANDIDATE
-        return [f"{col}__frozen_{i}" for i in range(k)] if frozen else super()._col_names(col, k)
+    @staticmethod
+    def _given(rows, X: pd.DataFrame, embeddings: Mapping[str, Any] | None) -> None:
+        for col in rows.columns:
+            if embeddings is not None and col in embeddings:
+                e = np.asarray(embeddings[col], dtype=np.float32)
+                if len(e) != len(X):
+                    raise ValueError(f"{len(e)} embeddings for {len(X)} rows of {col!r}")
+                rows.embeddings[col] = e
 
-    def __getstate__(self):
-        state = super().__getstate__()
-        state.pop("_gate_proto", None)
-        state.pop("_gate_splits", None)
-        return state
+    def _assemble(self, X: pd.DataFrame, rows, frames: dict, image_rows=None) -> pd.DataFrame:
+        parts = [X.drop(columns=self.columns_)]
+        for col in self.columns_:
+            if col in self.pca_:
+                emb = (rows if col in self.text_columns_ else image_rows).embeddings[col]
+                pca = self.pca_[col].transform(emb)
+                names = [f"{col}__pca_{i}" for i in range(pca.shape[1])]
+                parts.append(pd.DataFrame(pca, index=X.index, columns=names))
+            f = frames[col]
+            if f.shape[1]:
+                f = f.fillna(self.medians_[col]).fillna(0.0)
+            parts.append(pd.DataFrame(f.to_numpy(), index=X.index, columns=[_output_name(col, c) for c in f.columns]))
+        return pd.concat(parts, axis=1)
