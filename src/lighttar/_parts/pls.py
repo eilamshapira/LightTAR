@@ -1,5 +1,5 @@
-"""Adaptive PLS: supervised directions per text column from two encoder layers, the last (12: the frozen sentence
-embedding) and layer 6 (pooled in the attention's encoder pass), each L2-normalised per row; continuum-regression
+"""Adaptive PLS: supervised directions per text column from two encoder layers, the last (the frozen sentence
+embedding) and the middle one (half the depth: layer 6 of 12), each L2-normalised per row; continuum-regression
 directions (PLS shrunk toward PCA, m = 60; the projection is .._core.LightTARProjection).
 
 How many directions a column keeps (adaptive): the training rows get cross-fitted directions (each row's from the fit on
@@ -18,14 +18,14 @@ import numpy as np
 from .._core import LightTARProjection, _moment_sums, raw_target
 from .._targets import Task, oof_metric
 
-LAYERS = (12, 6)
+LAYERS = ("last", "middle")  # the keys of a column's two layers in `states`
 M = 60.0
 STAGE_K = 4  # directions fitted first
 STAGES = (10, 30, 100)  # then, for the columns that used them all: 10, 30, 100 and finally every direction
 
 
 def layer_inputs(states: dict, col: str, rows: np.ndarray) -> list[np.ndarray]:
-    """[layer 12, layer 6] of one text column for `rows`, each row L2-normalised. states: {col: {layer: (n, width)}}."""
+    """[last layer, middle layer] of one column for `rows`, each row L2-normalised. states: {col: {key: (n, width)}}."""
     out = []
     for layer in LAYERS:
         h = states[col][layer][rows].astype(np.float64)
@@ -70,7 +70,8 @@ class BaseResidual:
     directions' residual on the target's residual, both residuals taken on [1, base]. So [1, base] is factored ONCE per
     fold (thin SVD, small singular values dropped as lstsq does), for every text column and every j; each candidate
     direction then costs one small regression on j columns. Same predictions as the joint fit whenever
-    [1, base, Z] has full column rank (else both are least-squares fits of the same space)."""
+    [1, base, Z] has full column rank (else both are least-squares fits of the same space; a direction inside the
+    base's span adds nothing, see residuals)."""
 
     def __init__(self, base: np.ndarray, Y: np.ndarray, folds):
         B = np.nan_to_num(np.asarray(base, dtype=np.float64))
@@ -122,11 +123,20 @@ class BaseResidual:
         )
 
     def residuals(self, Z: np.ndarray):
-        """(training residuals, test residuals) of the directions on [1, base], per fold."""
+        """(training residuals, test residuals) of the directions on [1, base], per fold, projected twice (as classical
+        Gram-Schmidt twice). A direction whose training residual is rounding, at most eps * max(rows, base columns + 1)
+        of its own norm (as when the base already spans the fold's training rows: as many base columns as rows), lies in
+        the base's span: it is set to zero, so it adds nothing to the read-out instead of a fit to rounding."""
         tr_out, te_out = [], []
         for (tr, te), U, H in zip(self.folds, self.U, self.H):
             c = U.T @ Z[tr]
-            tr_out.append(Z[tr] - U @ c), te_out.append(Z[te] - H @ c)
+            R, Rte = Z[tr] - U @ c, Z[te] - H @ c
+            c = U.T @ R
+            R, Rte = R - U @ c, Rte - H @ c
+            tol = np.finfo(np.float64).eps * max(len(tr), self.n_base + 1)
+            flat = np.linalg.norm(R, axis=0) <= tol * np.linalg.norm(Z[tr], axis=0)
+            R[:, flat], Rte[:, flat] = 0.0, 0.0
+            tr_out.append(R), te_out.append(Rte)
         return tr_out, te_out
 
     def _metric(self, Zte, Ztr, y, Y, is_cls, n_classes, j) -> float:
@@ -170,7 +180,7 @@ class PLS:
     def prepare(self, states: dict, columns: list[str], ctx) -> None:
         """The first half: the layer inputs, the moment sums and the first-stage fits of every column. Needs neither
         the other parts' columns nor the attention, so the parallel run does it while the attention trains.
-        states: {col: {12: (n, width) embeddings, 6: (n, width) pooled layer 6}}."""
+        states: {col: {"last": (n, width) embeddings, "middle": (n, width) the middle layer}}."""
         self.columns = sorted(columns)
         y, is_cls, folds = ctx.y, ctx.task.is_cls, ctx.folds
         pool = np.arange(len(y))

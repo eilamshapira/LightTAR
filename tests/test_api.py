@@ -6,6 +6,7 @@ import pickle
 import re
 import subprocess
 import sys
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -39,20 +40,29 @@ def _split(X, y, emb, n=120):
 
 
 def test_public_surface():
-    assert sorted(lighttar.__all__) == ["LightTAR", "__version__", "detect_image_columns", "detect_text_columns"]
+    assert sorted(lighttar.__all__) == [
+        "GatedLightTAR",
+        "LightTAR",
+        "PrecomputedEncoder",
+        "__version__",
+        "detect_image_columns",
+        "detect_text_columns",
+    ]
     assert re.fullmatch(r"\d+\.\d+\.\d+((a|b|rc)\d+)?(\.post\d+)?(\.dev\d+)?", lighttar.__version__)
     assert list(LightTAR().get_params()) == sorted(
         ["columns", "lexical", "neighbors", "numeracy", "attention", "pls", "n_pca", "task", "attention_layer"]
         + ["neighbors_k", "model_name", "device", "random_state", "parallel", "image_model_name", "image_folder"]
+        + ["encoder"]
     )
     p = LightTAR().get_params()
     assert all(p[g] is True for g in ("lexical", "neighbors", "numeracy", "attention", "pls"))
-    assert (p["columns"], p["n_pca"], p["task"], p["attention_layer"], p["neighbors_k"]) == (
-        None,
+    assert (p["columns"], p["n_pca"], p["task"], p["attention_layer"], p["neighbors_k"], p["encoder"]) == (
+        "auto",
         30,
         "auto",
-        8,
+        2 / 3,
         "cbrt",
+        None,
     )
     assert (p["model_name"], p["random_state"], p["parallel"]) == ("intfloat/e5-small-v2", 42, True)
     assert (p["image_model_name"], p["image_folder"]) == ("facebook/dinov3-vits16-pretrain-lvd1689m", None)
@@ -120,6 +130,18 @@ def test_fit_then_transform_on_new_rows(frame):
     assert list(Z_new.columns) == list(Z.columns) and len(Z_new) == 40
     assert not Z.isna().any().any() and not Z_new.isna().any().any()  # numeracy gaps filled with training medians
     assert lt.fit(X_tr, y_tr, embeddings=e_tr) is lt
+
+
+def test_a_feature_no_training_row_has_is_zero(frame):
+    """No title has a year: that feature is 0 and has no training median (pandas silences the warning of an all-missing
+    median with catch_warnings, which leaks when fits run in threads, as in GatedLightTAR)."""
+    X, y, emb = frame
+    lt = LightTAR(columns=COLS, **NO_ENCODER)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        Z = lt.fit_transform(X, y, embeddings=emb)
+    assert (Z["title__numeracy_max_year"] == 0).all()
+    assert not any(name.endswith("max_year") for name in lt.medians_["title"].index)
 
 
 def test_all_off_is_the_pca_of_each_embedding(frame):

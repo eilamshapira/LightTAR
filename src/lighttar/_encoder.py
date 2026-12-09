@@ -221,11 +221,6 @@ class Encoded:
     pooled: dict
 
 
-def last_layer(model_name: str, device: torch.device) -> int:
-    """The encoder's number of layers: hidden_states[last_layer] is its last hidden state."""
-    return FrozenEncoder(model_name, device).load()[1].config.num_hidden_layers
-
-
 def l2_normalised(e: np.ndarray) -> np.ndarray:
     return e / np.clip(np.linalg.norm(e, axis=1, keepdims=True), 1e-12, None)
 
@@ -276,5 +271,7 @@ def sentence_embeddings(strings: list[str], model_name: str, device: torch.devic
     """(n, width) L2-normalised masked mean pool of the last layer, float32: the frozen sentence embedding. The same
     pass as the parts' (encode), so a string gets the same embedding whether it comes from here or from a pass that
     also keeps token states."""
-    last = last_layer(model_name, device)
+    from ._layers import n_layers
+
+    last = n_layers(model_name)
     return l2_normalised(encode(strings, model_name, device, pool_layers=(last,)).pooled[last])

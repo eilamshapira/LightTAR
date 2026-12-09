@@ -1,7 +1,0 @@
-# The lowest versions of the dependencies (text columns): the CI job minimum-versions installs exactly these.
-numpy==1.22.0
-pandas==1.5.0
-scipy==1.9.0
-scikit-learn==1.2.0
-torch==2.1.0
-transformers==4.36.0

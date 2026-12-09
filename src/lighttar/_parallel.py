@@ -142,12 +142,32 @@ class Background:
 PROCESS_MIN_CHARS = 500_000
 
 
+_SHARE = 1  # the forked jobs of this many fits run at the same time (GatedLightTAR's fits): they divide the CPUs
+
+
 def text_workers() -> int:
-    """Worker processes for the text chunks: the CPUs this process may use (a CPU mask, e.g. from taskset, caps it)."""
+    """Worker processes for the text chunks: the CPUs this process may use (a CPU mask, e.g. from taskset, caps it),
+    divided among the fits whose jobs run at the same time."""
     try:
-        return max(1, len(os.sched_getaffinity(0)))
+        n = len(os.sched_getaffinity(0))
     except AttributeError:  # no affinity on this platform
-        return max(1, os.cpu_count() or 1)
+        n = os.cpu_count() or 1
+    return max(1, n // _SHARE)
+
+
+def sharing(fn: Callable[[], object], share: int) -> Callable[[], object]:
+    """fn, run as one of `share` fits' jobs that run at the same time: its text worker processes take their share of
+    the CPUs (for a forked child, where the setting stays in the child)."""
+
+    def run():
+        global _SHARE
+        before, _SHARE = _SHARE, max(1, int(share))
+        try:
+            return fn()
+        finally:
+            _SHARE = before
+
+    return run
 
 
 def process_map(fn: Callable, items: list, n_chars: int) -> list:

@@ -113,9 +113,40 @@ def test_attention_and_pls_alone_and_other_layer():
     assert {"review__pca_0", "review__attention_0"} <= set(Z.columns)
     assert lt.transform(X.iloc[120:]).shape == (40, Z.shape[1])
     assert lt.diagnostics()["attention_layer"] == 6 and "pls_directions" in lt.diagnostics()
-    with pytest.raises(ValueError, match="layer"):
-        LightTAR(columns=["review"], attention_layer=4, device="cpu", **off).fit_transform(X, (good > 0).astype(int))
+    relative = LightTAR(columns=["review", "title"], attention_layer=0.5, device="cpu", **off)  # 6 of 12 layers
+    np.testing.assert_array_equal(relative.fit_transform(X.iloc[:120], y[:120]).to_numpy(), Z.to_numpy())
+    low = LightTAR(columns=["review"], attention_layer=4, device="cpu", **off)  # below the middle layer pls reads
+    assert low.fit(X.iloc[:120], y[:120]).diagnostics()["attention_layer"] == 4
+    with pytest.raises(ValueError, match="out of range"):
+        LightTAR(columns=["review"], attention_layer=13, device="cpu", **off).fit(X.iloc[:120], y[:120])
     only_pls = LightTAR(columns=["review"], attention=False, device="cpu", **off)
     Zp = only_pls.fit_transform(X.iloc[:120], y[:120])
     k = only_pls.diagnostics()["pls_directions"]["review"]
     assert [c for c in Zp.columns if "__pls_" in c] == [f"review__pls_{j}" for j in range(k)]
+
+
+def test_precomputed_encoder_with_the_encoders_own_states():
+    """Vectors from the package's own encoder pass give the features of a run that encodes; the fallback encodes the
+    cells without a vector."""
+    from lighttar import PrecomputedEncoder
+
+    X, good = table(160)
+    y = (good > 0).astype(int)
+    vectors = {}
+    for col in ("review", "title"):
+        uniq = sorted(set(X[col]))
+        out = enc.encode([enc.passage(col, u) for u in uniq], enc.MODEL_NAME, CPU, pool_layers=(6, 12))
+        last = enc.l2_normalised(out.pooled[12])
+        vectors[col] = {u: np.stack([last[i], out.pooled[6][i]]) for i, u in enumerate(uniq)}
+    kw = dict(columns=["review", "title"], attention=False, device="cpu")
+    own = LightTAR(**kw)
+    Z = own.fit_transform(X.iloc[:120], y[:120])
+    cached = LightTAR(encoder=PrecomputedEncoder(vectors), **kw)
+    np.testing.assert_array_equal(cached.fit_transform(X.iloc[:120], y[:120]).to_numpy(), Z.to_numpy())
+    np.testing.assert_array_equal(cached.transform(X.iloc[120:]).to_numpy(), own.transform(X.iloc[120:]).to_numpy())
+    half = {col: dict(list(v.items())[::2]) for col, v in vectors.items()}
+    with pytest.raises(KeyError):
+        LightTAR(encoder=PrecomputedEncoder(half), **kw).fit(X.iloc[:120], y[:120])
+    filled = LightTAR(encoder=PrecomputedEncoder(half, fallback=True), **kw).fit_transform(X.iloc[:120], y[:120])
+    pca = [c for c in Z.columns if "__pca_" in c]
+    np.testing.assert_allclose(filled[pca].to_numpy(), Z[pca].to_numpy(), atol=1e-4)

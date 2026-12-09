@@ -33,19 +33,23 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Typing :: Typed",
 ]
-# minimum versions: tested exactly (ci/minimum-text.txt, ci/minimum-image.txt; the CI job "minimum-versions")
+# minimum versions: tested exactly (ci/minimum.txt; the CI job "minimum-versions"). The image encoder (DINOv3) needs
+# transformers 4.56, which needs torch 2.3; image loading needs Pillow 9.1. torchvision is not needed.
 dependencies = [
     "numpy>=1.22",
     "pandas>=1.5",
+    "pillow>=9.1",
     "scipy>=1.9",
     "scikit-learn>=1.2",
-    "torch>=2.1",
-    "transformers>=4.36",
+    "torch>=2.3",
+    "transformers>=4.56",
 ]
 
 [project.optional-dependencies]
-# the image encoder (DINOv3) needs transformers 4.56, which needs torch 2.3; the fast image processor needs Pillow 9.1
-image = ["pillow>=9.1", "torch>=2.3", "torchvision>=0.18", "transformers>=4.56"]
+# text, image and all: the extras of earlier versions; everything is installed by default now
+text = []
+image = []
+all = []
 dev = ["pytest>=7", "ruff>=0.6", "build>=1.2"]
 
 [project.urls]

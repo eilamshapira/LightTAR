@@ -94,13 +94,17 @@ def _count_chunk(args):
         return {}, csr_matrix((len(docs), 0), dtype=cv.dtype)
 
 
-def fit_analyzer(docs: list[str], kw: dict):
-    """One analyzer's fitted vectorizer and the documents' TF-IDF matrix; (None, None) for an empty vocabulary."""
+def fit_analyzer(docs: list[str], kw: dict, apply_docs: list[str] | None = None):
+    """One analyzer's fitted vectorizer and the documents' TF-IDF matrix; (None, None) for an empty vocabulary. With
+    apply_docs, also their matrix from the fitted vectorizer, third (None for an empty vocabulary)."""
     v = ChunkedTfidfVectorizer(sublinear_tf=True, min_df=2, dtype=np.float32, max_features=MAX_FEATURES, **kw)
     try:
-        return v, v.fit_transform(_prepare(docs, kw["analyzer"]))
+        fitted = v, v.fit_transform(_prepare(docs, kw["analyzer"]))
     except ValueError:  # empty vocabulary
-        return None, None
+        fitted = None, None
+    if apply_docs is None:
+        return fitted
+    return (*fitted, None if fitted[0] is None else fitted[0].transform(_prepare(apply_docs, kw["analyzer"])))
 
 
 class _Tfidf:
@@ -137,6 +141,8 @@ class Lexical:
         self.task, self.top = ctx.task, ctx.top
         return {self.block: class_columns(oof, ctx.task, ctx.top)}
 
-    def transform(self, data) -> dict:
-        X = self.tfidf.transform(row_documents(data.texts, data.columns))
+    def transform(self, data, X=None) -> dict:
+        """X: the rows' TF-IDF matrix, when it was built elsewhere (by the fit's forked job)."""
+        if X is None:
+            X = self.tfidf.transform(row_documents(data.texts, data.columns))
         return {self.block: class_columns(self.model.predict(X), self.task, self.top)}

@@ -27,8 +27,8 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: pyproject.toml
-      - run: pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-      - run: pip install -e ".[image,dev]"
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -e ".[dev]"
       - run: ruff check
       - run: ruff format --check
       - run: pytest
@@ -38,23 +38,13 @@ jobs:
   minimum-versions:
     # the lowest versions pyproject.toml allows, installed exactly, on the lowest Python
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - floors: ci/minimum-text.txt
-            torch: torch
-            extras: dev
-          - floors: ci/minimum-image.txt
-            torch: torch torchvision
-            extras: image,dev
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
-      - run: pip install -c ${{ matrix.floors }} ${{ matrix.torch }} --index-url https://download.pytorch.org/whl/cpu
-      - run: pip install -c ${{ matrix.floors }} -e ".[${{ matrix.extras }}]"
+      - run: pip install -c ci/minimum.txt torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -c ci/minimum.txt -e ".[dev]"
       - run: pip list
       - run: pytest
         env:

@@ -130,8 +130,6 @@ def test_load_image_grayscale_and_input_kept(tmp_path):
 @needs_encoder
 def test_image_encoder(tmp_path):
     """The default groups on an image column with the image encoder on the CPU: the label is the image's color."""
-    pytest.importorskip("PIL")
-    pytest.importorskip("torchvision")
     from PIL import Image
 
     rng = np.random.default_rng(0)
@@ -151,3 +149,45 @@ def test_image_encoder(tmp_path):
     assert "photo__attention_0" in Z.columns and "photo__neighbors_0" in Z.columns
     assert list(Z_new.columns) == list(Z.columns) and not Z_new.isna().any().any()
     assert lt.diagnostics()["image"]["attention_oof_metric"] > 0.9
+
+
+def _images(rng):
+    """RGB images of several sizes and aspect ratios, one already at the processor's size."""
+    from PIL import Image
+
+    sizes = [(224, 224), (40, 60), (512, 384), (300, 301), (1, 7)]
+    return [Image.fromarray(rng.integers(0, 256, (h, w, 3), dtype=np.uint8)) for w, h in sizes]
+
+
+def test_dinov3_pixels():
+    from lighttar._image import DINOV3_PROCESSORS, DINOv3Pixels
+
+    config = {"image_processor_type": DINOV3_PROCESSORS[1], "resample": 2, "size": {"height": 224, "width": 224}}
+    assert DINOv3Pixels.handles(config)
+    assert not DINOv3Pixels.handles({**config, "resample": 3})
+    assert not DINOv3Pixels.handles({**config, "do_center_crop": True, "crop_size": {"height": 200, "width": 200}})
+    assert not DINOv3Pixels.handles({**config, "size": {"shortest_edge": 256}})
+    assert not DINOv3Pixels.handles({**config, "image_processor_type": "ViTImageProcessor"})
+    images = _images(np.random.default_rng(0))
+    pv = DINOv3Pixels(config)(images)
+    assert pv.shape == (5, 3, 224, 224) and pv.dtype.is_floating_point
+    want = (np.asarray(images[0], np.float32) / 255 - [0.485, 0.456, 0.406]) / [0.229, 0.224, 0.225]
+    np.testing.assert_allclose(pv[0].permute(1, 2, 0).numpy(), want, atol=1e-5)  # no resize at the processor's size
+    for k, img in enumerate(images):  # each image alone: the same pixels as in a batch
+        assert np.array_equal(DINOv3Pixels(config)([img]).numpy()[0], pv[k].numpy())
+
+
+@needs_encoder
+def test_dinov3_pixels_are_the_processors():
+    """The DINOv3 checkpoint's own processor (it needs torchvision) and DINOv3Pixels give the same pixel values."""
+    pytest.importorskip("torchvision")
+    from transformers import AutoImageProcessor
+
+    from lighttar._image import IMAGE_MODEL_NAME, DINOv3Pixels, image_processor
+
+    ours = image_processor(IMAGE_MODEL_NAME)
+    assert isinstance(ours, DINOv3Pixels)
+    theirs = AutoImageProcessor.from_pretrained(IMAGE_MODEL_NAME)
+    images = _images(np.random.default_rng(1))
+    for img in images:
+        assert np.array_equal(ours([img]).numpy(), theirs(images=[img], return_tensors="pt")["pixel_values"].numpy())

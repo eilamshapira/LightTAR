@@ -1,20 +1,24 @@
 """The parts on their own: the chunked TF-IDF and numeracy equal the plain ones, the kernel ridge is sklearn's exact
 Ridge (its systems solved to float64 accuracy from a float32 factor), the adaptive PLS count through one factoring
-per fold equals refitting the read-out for every count, and an attention head trained in a stack with the other fold
-heads is the one trained alone."""
+per fold equals refitting the read-out for every count (and takes no direction when the base already fits the
+training rows), the out-of-fold metric ranks tied predictions as ties whatever their last bits, and an attention head
+trained in a stack with the other fold heads is the one trained alone."""
 
 import numpy as np
 import pytest
 import torch
 from scipy.sparse import csr_matrix
+from scipy.stats import rankdata, spearmanr
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import Ridge
+from sklearn.metrics import roc_auc_score
 
 import lighttar._parallel as parallel
 import lighttar._parts.lexical as lexical
 import lighttar._parts.numeracy as numeracy
 import lighttar._ridge as ridge
 from lighttar._parts.attention import (
+    AttnHead,
     AttnSpec,
     FoldBatcher,
     FoldData,
@@ -22,13 +26,15 @@ from lighttar._parts.attention import (
     _predict_heads,
     _TokenProjection,
     _train_heads,
+    dropout,
+    new_head,
     token_bank,
 )
 from lighttar._parts.neighbors import resolved_k
 from lighttar._parts.numeracy import NAMES, _to_float, cell_features, numeracy_matrix
 from lighttar._parts.pls import BaseResidual, greedy_count
 from lighttar._ridge import KernelFolds, spd_solve
-from lighttar._targets import Task, folds, oof_metric, targets
+from lighttar._targets import Task, folds, oof_metric, targets, tie_ranks
 
 CPU = torch.device("cpu")
 
@@ -212,6 +218,54 @@ def test_greedy_count_equals_refitting(task, seed):
     assert k == _literal_count(Z, y, Y, fold_list, t.is_cls, t.n_classes, base)
 
 
+@pytest.mark.parametrize("task", ["binary", "regression"])
+def test_a_base_that_spans_the_training_rows_takes_no_direction(task):
+    """More base columns than training rows: the base fits every fold's training rows exactly, so a direction adds
+    nothing (its residual is rounding). Every count is 0, whatever the rounding of the base."""
+    rng = np.random.default_rng(0)
+    n = 100
+    base = rng.standard_normal((n, 90))
+    Z = rng.standard_normal((n, 6))
+    signal = Z[:, :3].sum(1)
+    t = Task(task == "binary", 2 if task == "binary" else 1)
+    y = (signal > 0).astype(int) if t.is_cls else signal
+    fold_list, Y = folds(y, t), targets(y, t)
+    for seed in range(5):
+        noisy = base * (1 + 1e-13 * np.random.default_rng(seed).standard_normal(base.shape))
+        resid = BaseResidual(noisy, Y, fold_list)
+        assert all(u.shape[1] == len(tr) for u, (tr, _) in zip(resid.U, fold_list))
+        assert greedy_count(Z, y, Y, t.is_cls, t.n_classes, resid) == 0
+
+
+def test_oof_metric_is_the_usual_metric_without_ties():
+    rng = np.random.default_rng(0)
+    V = rng.standard_normal((300, 4))
+    V[:40], V[50:60, 2] = V[0], 3.0
+    np.testing.assert_array_equal(tie_ranks(V, rtol=0.0), rankdata(V, method="average", axis=0))
+    y = rng.standard_normal(300)
+    P = rng.standard_normal((300, 5))
+    assert oof_metric(P[:, :1], y, Task(False, 1)) == pytest.approx(spearmanr(P[:, 0], y)[0], abs=1e-12)
+    c = rng.integers(0, 5, 300)
+    assert oof_metric(P, c % 2, Task(True, 2)) == pytest.approx(roc_auc_score(c % 2, P[:, 1]), abs=1e-12)
+    macro = np.mean([roc_auc_score(c == k, P[:, k]) for k in range(5)])
+    assert oof_metric(P, c, Task(True, 5)) == pytest.approx(macro, abs=1e-12)
+    assert oof_metric(np.ones((10, 1)), y[:10], Task(False, 1)) == -np.inf
+    assert oof_metric(P, np.zeros(300, dtype=int), Task(True, 2)) == -np.inf
+
+
+@pytest.mark.parametrize("task", [Task(False, 1), Task(True, 2), Task(True, 5)])
+def test_tied_predictions_are_not_ranked_by_their_last_bits(task):
+    """Rows equal in exact arithmetic come out of a read-out differing in their last bits; the metric must not move
+    with those bits (with exact ranks it moves by about 0.01 here)."""
+    rng = np.random.default_rng(1)
+    y = rng.integers(0, task.n_classes, 300) if task.is_cls else rng.standard_normal(300)
+    P = rng.standard_normal((300, max(task.n_classes, 1)))
+    P[:100] = P[0]
+    for seed in range(5):
+        noisy = P * (1 + 1e-14 * np.random.default_rng(seed).standard_normal(P.shape))
+        assert oof_metric(noisy, y, task) == oof_metric(P, y, task)
+
+
 def _token_states(n_rows, width, seed):
     """Synthetic token states of four columns ({col: (flat float16, offsets, row -> cell id)}; "a" alone in its length
     bucket, "b", "c", "d" batched together) and a target read from them."""
@@ -254,10 +308,10 @@ def _run_stacks(states, cols, folds, stacks, width, is_cls, spec):
 
 @pytest.mark.parametrize("is_cls", [True, False])
 def test_stacked_heads_train_as_alone(is_cls):
-    """Training the fold heads together (one stack) gives the heads, and leaves the global random state, that training
-    each alone gives (dropout on: each head draws its masks from its own seed). Compared through the heads'
-    predictions: the bias of a column's score is not determined (the softmax over a cell's tokens ignores it, its
-    gradient is rounding noise), so it differs between any two runs that round differently."""
+    """Training the fold heads together (one stack) gives the heads that training each alone gives (dropout on: each
+    head draws its masks from its own seed), and neither touches torch's global random state. Compared through the
+    heads' predictions: the bias of a column's score is not determined (the softmax over a cell's tokens ignores it,
+    its gradient is rounding noise), so it differs between any two runs that round differently."""
     width, spec, cols = 8, AttnSpec(hidden=4, epochs=6, batch_size=16), ["a", "b", "c", "d"]
     states, signal = _token_states(150, width, 0)
     y = (signal > np.median(signal)).astype(int) if is_cls else signal
@@ -268,7 +322,59 @@ def test_stacked_heads_train_as_alone(is_cls):
     alone, rng_alone = _run_stacks(states, cols, folds, [[0], [1], [2]], width, is_cls, spec)
     for a, b in zip(together, alone):
         np.testing.assert_allclose(a, b, atol=1e-5)
-    assert torch.equal(rng_together, rng_alone)
+    torch.manual_seed(123)
+    assert torch.equal(rng_together, rng_alone) and torch.equal(rng_alone, torch.get_rng_state())
+
+
+def test_private_generators_draw_as_the_global_state():
+    """A head's init and its dropout masks come from its own generators, exactly as from torch's global random state
+    seeded the same way, and without touching it."""
+    spec = AttnSpec(hidden=4)
+    torch.manual_seed(5)
+    ref = AttnHead(3, 8, 2, spec)
+    before = torch.get_rng_state()
+    gen = torch.Generator().manual_seed(5)
+    head = new_head(3, 8, 2, spec, CPU, gen)
+    assert torch.equal(before, torch.get_rng_state())
+    for (n, a), (_, b) in zip(ref.state_dict().items(), head.state_dict().items()):
+        assert torch.equal(a, b), n
+    devices = [CPU] + ([torch.device("cuda")] if torch.cuda.is_available() else [])
+    for dev in devices:
+        x = torch.randn(32, 24, generator=torch.Generator().manual_seed(1)).to(dev)
+        torch.manual_seed(9)
+        want = [torch.nn.functional.dropout(x, 0.1, True) for _ in range(3)]
+        gen = torch.Generator(dev).manual_seed(9)
+        got = [dropout(x, 0.1, gen) for _ in range(3)]
+        assert all(torch.equal(a, b) for a, b in zip(want, got)), dev
+
+
+def test_heads_ignore_other_threads_random_draws():
+    """Another thread seeding and drawing from torch's global random state while the heads train changes nothing."""
+    import threading
+
+    width, spec, cols = 8, AttnSpec(hidden=4, epochs=4, batch_size=16), ["a", "b", "c", "d"]
+    states, signal = _token_states(120, width, 0)
+    y = (signal > np.median(signal)).astype(int)
+    folds = _fold_material(states, cols, y, width, 120)
+    quiet, _ = _run_stacks(states, cols, folds, [[0, 1, 2]], width, True, spec)
+    busy = threading.Event()
+
+    def draw():
+        i = 0
+        while not busy.is_set():
+            torch.manual_seed(i)
+            torch.rand(64)
+            i += 1
+
+    noise = threading.Thread(target=draw)
+    noise.start()
+    try:
+        noisy, _ = _run_stacks(states, cols, folds, [[0, 1, 2]], width, True, spec)
+    finally:
+        busy.set()
+        noise.join()
+    for a, b in zip(quiet, noisy):
+        np.testing.assert_array_equal(a, b)
 
 
 def test_a_stack_without_memory_runs_in_halves(monkeypatch):

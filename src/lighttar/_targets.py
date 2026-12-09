@@ -11,6 +11,7 @@ from sklearn.model_selection import KFold, StratifiedKFold
 SEED = 42
 N_FOLDS = 5
 MAX_CLASS_COLUMNS = 10
+TIE_RTOL = 1e-9  # predictions this close, relative to their column's largest magnitude, rank as tied (tie_ranks)
 
 
 @dataclass(frozen=True)
@@ -77,31 +78,51 @@ def class_columns(P: np.ndarray, task: Task, top: np.ndarray | None) -> np.ndarr
     return np.hstack([P[:, top], q.max(axis=1, keepdims=True), ent])
 
 
-def oof_metric(P: np.ndarray, y: np.ndarray, task: Task) -> float:
-    """AUROC (binary), macro one-vs-rest AUROC over the classes present (multiclass), Spearman (regression)."""
-    from scipy.stats import spearmanr
-    from sklearn.metrics import roc_auc_score
+def tie_ranks(V: np.ndarray, rtol: float = TIE_RTOL) -> np.ndarray:
+    """Average ranks (from 1) down each column of V (n, c), ties counted one half. Values that differ from their
+    neighbour in sorted order by at most rtol times the column's largest magnitude are tied: rows that are equal in
+    exact arithmetic (such as the many rows with the same cell) come out of a read-out differing in their last bits, in
+    an order that changes from run to run with the summation order, and those bits must not rank them. rtol=0: exact
+    ties only (as scipy's rankdata)."""
+    V = np.asarray(V, dtype=np.float64)
+    n = V.shape[0]
+    order = np.argsort(V, axis=0, kind="stable")
+    s = np.take_along_axis(V, order, axis=0)
+    starts = np.ones(s.shape, dtype=bool)  # the first value of each group of tied values
+    starts[1:] = np.diff(s, axis=0) > rtol * np.abs(s).max(axis=0, initial=0.0)
+    ends = np.ones(s.shape, dtype=bool)
+    ends[:-1] = starts[1:]
+    i = np.broadcast_to(np.arange(n)[:, None], s.shape)
+    first = np.maximum.accumulate(np.where(starts, i, 0), axis=0)
+    last = np.minimum.accumulate(np.where(ends, i, n - 1)[::-1], axis=0)[::-1]
+    R = np.empty_like(s)
+    np.put_along_axis(R, order, (first + last) / 2.0 + 1.0, axis=0)
+    return R
 
+
+def oof_metric(P: np.ndarray, y: np.ndarray, task: Task) -> float:
+    """AUROC (binary), macro one-vs-rest AUROC over the classes present (multiclass), Spearman (regression), all from
+    the ranks of the predictions with numerically tied predictions tied (tie_ranks). -inf where undefined."""
+    P = np.asarray(P, dtype=np.float64)
+    if not np.isfinite(P).all():
+        return -np.inf
     if not task.is_cls:
-        r = spearmanr(P[:, 0], y)[0]
-        return float(r) if np.isfinite(r) else -np.inf
-    if task.n_classes == 2:
-        return float(roc_auc_score(y == 1, P[:, 1])) if 0 < (y == 1).sum() < len(y) else -np.inf
-    aucs = _macro_auc_terms(P, y, task.n_classes)
+        a = tie_ranks(P[:, :1])[:, 0]
+        b = tie_ranks(np.asarray(y, dtype=np.float64)[:, None], rtol=0.0)[:, 0]  # the targets' own ties are exact
+        a, b = a - a.mean(), b - b.mean()
+        den = float(np.sqrt((a @ a) * (b @ b)))
+        return float(a @ b) / den if den > 0 else -np.inf
+    classes = [1] if task.n_classes == 2 else range(task.n_classes)
+    aucs = _auc_terms(P, y, [k for k in classes if 0 < (y == k).sum() < len(y)])
     return float(np.mean(aucs)) if len(aucs) else -np.inf
 
 
-def _macro_auc_terms(P: np.ndarray, y: np.ndarray, n_classes: int) -> np.ndarray:
-    """One-vs-rest AUROC of every class present, in the rank (Mann-Whitney) form, ties counted one half."""
-    from scipy.stats import rankdata
-
-    keep = [k for k in range(n_classes) if 0 < (y == k).sum() < len(y)]
+def _auc_terms(P: np.ndarray, y: np.ndarray, keep: list[int]) -> np.ndarray:
+    """One-vs-rest AUROC of each class in keep (its column of P), in the rank (Mann-Whitney) form."""
     if not keep:
         return np.zeros(0)
-    R = rankdata(np.asarray(P[:, keep], dtype=np.float64), method="average", axis=0)
-    col = np.full(n_classes, -1, dtype=np.int64)
-    col[keep] = np.arange(len(keep))
-    rows = np.nonzero(col[y] >= 0)[0]
-    rank_sum = np.bincount(col[y[rows]], weights=R[rows, col[y[rows]]], minlength=len(keep))
-    n_pos = np.bincount(col[y[rows]], minlength=len(keep)).astype(np.float64)
+    R = tie_ranks(P[:, keep])
+    pos = y[:, None] == np.asarray(keep)[None, :]
+    n_pos = pos.sum(axis=0).astype(np.float64)
+    rank_sum = np.where(pos, R, 0.0).sum(axis=0)
     return (rank_sum - n_pos * (n_pos + 1) / 2.0) / (n_pos * (len(y) - n_pos))

@@ -2,13 +2,14 @@
 returns the CLS token of chosen layers and the token states of one layer. The encoder is never trained.
 
 Images are loaded as RGB and shrunk to at most 512 pixels on their longest side, then passed through the checkpoint's
-image processor. hidden_states[l][:, 0] is the CLS token after transformer layer l, before the final layer norm (layer
-0 is the patch embedding). The token states of a layer are its CLS token followed by its patch tokens; the register
-tokens are left out."""
+image processor (for the DINOv3 checkpoints, its operations in plain torch: DINOv3Pixels). hidden_states[l][:, 0] is
+the CLS token after transformer layer l, before the final layer norm (layer 0 is the patch embedding). The token
+states of a layer are its CLS token followed by its patch tokens; the register tokens are left out."""
 
 from __future__ import annotations
 
 import io
+import json
 import os
 from collections.abc import Sequence
 
@@ -18,6 +19,8 @@ import torch
 IMAGE_MODEL_NAME = "facebook/dinov3-vits16-pretrain-lvd1689m"
 MAX_IMAGE_SIZE = 512  # longest side after loading (thumbnail, LANCZOS)
 BATCH_SIZE = 64
+IMAGENET_MEAN, IMAGENET_STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
+DINOV3_PROCESSORS = ("DINOv3ViTImageProcessor", "DINOv3ViTImageProcessorFast")
 
 _LOADED: dict = {}
 
@@ -58,14 +61,60 @@ def unique_images(values: Sequence, image_folder: str | None, column: str) -> tu
     return items, uid
 
 
-def _need_image_extra():
+class DINOv3Pixels:
+    """The DINOv3 checkpoints' image processor in plain torch (theirs needs torchvision): each image rescaled to [0, 1],
+    resized (bilinear, antialiased) to the checkpoint's size and normalised; the processor's operations, in its order,
+    on float32, so the same pixel values."""
+
+    def __init__(self, config: dict):
+        size = config.get("size") or {"height": 224, "width": 224}
+        self.size = (int(size["height"]), int(size["width"]))
+        self.scale = float(config.get("rescale_factor") or 1 / 255)
+        self.mean = torch.tensor(config.get("image_mean") or IMAGENET_MEAN, dtype=torch.float32).view(-1, 1, 1)
+        self.std = torch.tensor(config.get("image_std") or IMAGENET_STD, dtype=torch.float32).view(-1, 1, 1)
+
+    @staticmethod
+    def handles(config: dict) -> bool:
+        """Whether a checkpoint's processor config is one these operations reproduce."""
+        return (
+            config.get("image_processor_type") in DINOV3_PROCESSORS
+            and config.get("resample", 2) == 2  # bilinear
+            and set(config.get("size") or {"height": 224, "width": 224}) == {"height", "width"}
+            and all(config.get(k, True) is not False for k in ("do_resize", "do_rescale", "do_normalize"))
+            and not config.get("do_center_crop")
+        )
+
+    def __call__(self, images: Sequence) -> torch.Tensor:
+        """(n, 3, height, width) float32 pixel values of RGB PIL images."""
+        out = []
+        for img in images:
+            x = torch.from_numpy(np.array(img)).permute(2, 0, 1)[None] * self.scale
+            if tuple(x.shape[-2:]) != self.size:
+                x = torch.nn.functional.interpolate(
+                    x, size=self.size, mode="bilinear", align_corners=False, antialias=True
+                )
+            out.append((x - self.mean) / self.std)
+        return torch.cat(out)
+
+
+def image_processor(model_name: str):
+    """images -> (n, 3, height, width) pixel values: the checkpoint's image processor, or for the DINOv3 checkpoints
+    its operations in plain torch (DINOv3Pixels: no torchvision needed)."""
+    from transformers.utils import cached_file
+
+    from ._encoder import cached_or_fetched
+
+    with open(cached_or_fetched(cached_file, model_name, filename="preprocessor_config.json")) as f:
+        config = json.load(f)
+    if DINOv3Pixels.handles(config):
+        return DINOv3Pixels(config)
     try:
-        import PIL  # noqa: F401
-        import torchvision  # noqa: F401
+        from transformers import AutoImageProcessor
+
+        proc = cached_or_fetched(AutoImageProcessor.from_pretrained, model_name)
     except ImportError as e:
-        raise ImportError(
-            "image columns need Pillow and torchvision (the image processor): pip install 'lighttar[image]'"
-        ) from e
+        raise ImportError(f"the image processor of {model_name} needs torchvision (the same build as torch)") from e
+    return lambda images: proc(images=list(images), return_tensors="pt")["pixel_values"]
 
 
 def load_image(item):
@@ -113,17 +162,10 @@ class FrozenImageEncoder:
             p.requires_grad_(False)
         return model
 
-    def n_full(self) -> int:
-        return int(self.load()[1].config.num_hidden_layers)
-
     def load(self):
         key = ("image", self.model_name, str(self.device))
         if key not in _LOADED:
-            from transformers import AutoImageProcessor
-
-            _need_image_extra()
-
-            _LOADED[key] = (AutoImageProcessor.from_pretrained(self.model_name, use_fast=True), self._from_pretrained())
+            _LOADED[key] = (image_processor(self.model_name), self._from_pretrained())
         proc, model = _LOADED[key]
         n_full = getattr(model.config, "num_hidden_layers", None)
         if self.n_layers is not None and n_full is not None and self.n_layers < n_full:
@@ -132,11 +174,6 @@ class FrozenImageEncoder:
                 _LOADED[cut_key] = self._from_pretrained(num_hidden_layers=self.n_layers)
             model = _LOADED[cut_key]
         return proc, model
-
-
-def last_layer(model_name: str, device: torch.device) -> int:
-    """The encoder's number of transformer layers (the index of its last hidden state)."""
-    return FrozenImageEncoder(model_name, device).n_full()
 
 
 def _threads() -> int:
@@ -178,7 +215,7 @@ def image_states(
     threads = _threads()
 
     def pixels(rows):
-        return proc(images=[load_image(items[r]) for r in rows], return_tensors="pt")["pixel_values"]
+        return proc([load_image(items[r]) for r in rows])
 
     def prepare(rows, pool, shares):
         share = -(-len(rows) // shares)

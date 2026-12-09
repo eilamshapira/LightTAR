@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use lighttar, please cite the paper below."
 title: "lighttar: target-aware features for the text and image columns of a table, from frozen encoders"
 type: software
-version: 0.2.0
-date-released: 2026-12-04
+version: 0.2.1
+date-released: 2026-12-10
 authors:
   - family-names: Shapira
     given-names: Eilam

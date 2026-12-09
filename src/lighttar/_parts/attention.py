@@ -1,4 +1,4 @@
-"""Attention part: a small attention head over the frozen token states of one encoder layer (8 by default).
+"""Attention part: a small attention head over the frozen token states of one encoder layer (two thirds deep: 8 of 12).
 
 Per text column c: s_t = v_c . tanh(W_c h_t), a = softmax over the cell's tokens, z_c = sum_t a_t h_t; then a linear
 layer on [z_c for all columns]. Cross-fitted on the part folds; early stopping on an inner split of each fold's
@@ -8,6 +8,7 @@ one stacked product per column), each as it would train alone (up to float round
 from __future__ import annotations
 
 import dataclasses
+import math
 
 import numpy as np
 import torch
@@ -48,6 +49,34 @@ class AttnHead(nn.Module):
         self.out = nn.Linear(n_cols * width, n_out)
 
 
+def new_head(
+    n_cols: int, width: int, n_out: int, spec: AttnSpec, device, generator: torch.Generator | None = None
+) -> AttnHead:
+    """An AttnHead on the device, made without torch's global random state (so that other threads' use of it changes
+    nothing here, and nothing here changes theirs): built on the meta device, then its layers initialised from
+    `generator` exactly as nn.Linear initialises them from the global state (in the order the layers are made); without
+    a generator its weights are left for load_state_dict."""
+    with torch.device("meta"):
+        head = AttnHead(n_cols, width, n_out, spec)
+    head = head.to_empty(device="cpu")
+    if generator is not None:
+        for m in head.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.kaiming_uniform_(m.weight, a=math.sqrt(5), generator=generator)
+                fan_in = m.weight.shape[1]
+                bound = 1 / math.sqrt(fan_in) if fan_in > 0 else 0
+                nn.init.uniform_(m.bias, -bound, bound, generator=generator)
+    return head.to(device)
+
+
+def dropout(x: torch.Tensor, p: float, generator: torch.Generator) -> torch.Tensor:
+    """F.dropout in training mode with its mask drawn from `generator`: the same output as F.dropout drawing from the
+    global random state when that state equals the generator's."""
+    if x.is_cuda and hasattr(torch, "_fused_dropout"):
+        return torch._fused_dropout(x, 1.0 - p, generator)[0]
+    return x * torch.empty_like(x).bernoulli_(1.0 - p, generator=generator).div_(1.0 - p)
+
+
 # ---------------------------------------------------------------------------------------- batches
 
 
@@ -57,7 +86,7 @@ def token_bank(states: dict, columns: list[str], device: torch.device) -> dict:
     for col in columns:
         flat, off, uid = states[col]
         t = torch.from_numpy(np.ascontiguousarray(flat))
-        if device.type == "cuda" and t.numel() * t.element_size() < 0.5 * torch.cuda.mem_get_info(device)[0]:
+        if device.type == "cuda" and t.numel() * t.element_size() < 0.5 * free_bytes(device):
             t = t.to(device)
         bank[col] = (
             t,
@@ -282,17 +311,6 @@ def _padded(rows: list[np.ndarray]) -> np.ndarray:
     return np.stack([np.pad(r, (0, n - len(r)), mode="edge") for r in rows])
 
 
-def _rng_state(device: torch.device) -> torch.Tensor:
-    return torch.cuda.get_rng_state(device) if device.type == "cuda" else torch.get_rng_state()
-
-
-def _set_rng_state(state: torch.Tensor, device: torch.device) -> None:
-    if device.type == "cuda":
-        torch.cuda.set_rng_state(state, device)
-    else:
-        torch.set_rng_state(state)
-
-
 def _val_losses(heads, batcher: FoldBatcher, live: list[int], rows_va: list, T_va: list, loss_fn, device) -> dict:
     """Each live head's mean loss on its inner validation rows, summed over chunks of 512 rows as for one head."""
     chunk, key = 512, tuple(live)
@@ -325,7 +343,10 @@ def _train_heads(
     """One head per fold, trained together: at each step every head takes the next batch of its own shuffled rows (the
     columns of all heads scored in one stacked product), and its own optimiser steps on its own loss; each head draws
     its init, its shuffles and its dropout masks from its own seed and stops on its own inner validation. So every head
-    is the one training it alone gives, up to float rounding. The rows and targets of an epoch go to the device once."""
+    is the one training it alone gives, up to float rounding. The rows and targets of an epoch go to the device once.
+    The init and the dropout masks come from each head's own generators, not from torch's global random state: they
+    are the ones torch.manual_seed(seed) would give, and other threads drawing random numbers meanwhile change
+    nothing."""
     loss_fn = nn.CrossEntropyLoss() if is_cls else nn.MSELoss()
 
     def to_t(a):
@@ -335,11 +356,11 @@ def _train_heads(
 
     heads, streams, gens = [], [], []
     for f in folds:
-        torch.manual_seed(f.seed)
-        heads.append(AttnHead(n_cols, width, n_out, spec).to(device))
-        streams.append(_rng_state(device))  # the head's dropout stream, where its seed left it
+        init = torch.Generator().manual_seed(f.seed)
+        heads.append(new_head(n_cols, width, n_out, spec, device, init))
+        # dropout masks: on the CPU the init's generator goes on, on a GPU the device's own (manual_seed seeds both)
+        streams.append(init if device.type != "cuda" else torch.Generator(device).manual_seed(f.seed))
         gens.append(np.random.RandomState(f.seed))
-    cpu_state = torch.get_rng_state()
     # one optimiser for every head: AdamW updates each parameter on its own, and skips a parameter without a gradient,
     # so a head that takes no step (its epoch is over) keeps its weights and moments as with an optimiser of its own
     opt = torch.optim.AdamW([p for h in heads for p in h.parameters()], lr=spec.lr, weight_decay=spec.weight_decay)
@@ -364,9 +385,7 @@ def _train_heads(
                 k = min(bs, len(rows_tr[g]) - i)
                 if k <= 0:  # this head's epoch has ended
                     continue
-                _set_rng_state(streams[g], device)
-                out = heads[g].out(heads[g].drop(z[j, :k]))
-                streams[g] = _rng_state(device)
+                out = heads[g].out(dropout(z[j, :k], spec.dropout, streams[g]))
                 loss = loss + loss_fn(out.float(), T_ep[j][i : i + k])
                 stepped.append(g)
             opt.zero_grad()
@@ -389,9 +408,6 @@ def _train_heads(
     for g, state in enumerate(best_state):
         if state is not None:  # no finite validation loss: the last epoch's weights
             heads[g].load_state_dict(state)
-    # the global random state as training the heads one after the other leaves it: the last head's
-    torch.set_rng_state(cpu_state)
-    _set_rng_state(streams[-1], device)
     return heads
 
 
@@ -426,20 +442,26 @@ def _by_stacks(stack: list[int], run) -> list:
     return _by_stacks(stack[: len(stack) // 2], run) + _by_stacks(stack[len(stack) // 2 :], run)
 
 
-def _stacks(
-    n_heads: int, states: dict, columns: list[str], width: int, spec: AttnSpec, device: torch.device
-) -> list[list[int]]:
-    """The heads run together (trained, or predicting), in order: as many per stack as keep one step's token states
-    under the budget (STACK_BYTES, and a quarter of the free memory on a GPU). A stack's size changes only the speed:
-    every head trains and predicts the same in any stack."""
-    budget = STACK_BYTES
-    if device.type == "cuda":
-        budget = min(budget, torch.cuda.mem_get_info(device)[0] // 4)
+def free_bytes(device: torch.device) -> int:
+    """Memory of a CUDA device this process can use now: the device's free memory and the blocks this process's
+    allocator holds unused."""
+    return torch.cuda.mem_get_info(device)[0] + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+
+
+def _stacks(n_heads: int, states: dict, columns: list[str], width: int, spec: AttnSpec, device: torch.device):
+    """The heads run together (trained, or predicting), in order, one stack after the other: as many per stack as keep
+    one step's token states under the budget (STACK_BYTES, and on a GPU a quarter of the memory free when the stack
+    starts, so a stack uses the memory that other work freed meanwhile). A stack's size changes only the speed: every
+    head trains and predicts the same in any stack."""
     longest = [int(np.max(np.diff(states[c][1]))) if len(states[c][1]) > 1 else 1 for c in columns]
     tokens = sum(min(spec.max_tokens, next((b for b in LENGTH_BUCKETS if n <= b), n)) for n in longest)
     per_head = 4 * width * max(tokens, 1) * max(512, 3 * spec.batch_size)
-    size = int(np.clip(budget // per_head, 1, n_heads))
-    return [list(range(i, min(i + size, n_heads))) for i in range(0, n_heads, size)]
+    i = 0
+    while i < n_heads:
+        budget = STACK_BYTES if device.type != "cuda" else min(STACK_BYTES, free_bytes(device) // 4)
+        size = int(np.clip(budget // per_head, 1, n_heads - i))
+        yield list(range(i, i + size))
+        i += size
 
 
 class Attention:
@@ -450,53 +472,18 @@ class Attention:
         self.spec = AttnSpec() if spec is None else spec
 
     def fit_transform(self, states: dict, columns: list[str], layer: int, ctx) -> dict:
-        from sklearn.model_selection import train_test_split
-
-        spec, y, task, device = self.spec, ctx.y, ctx.task, ctx.device
-        self.layer, self.task, self.top, self.columns = layer, task, ctx.top, columns
-        width = next(iter(states.values()))[0].shape[1]
-        self.width, self.n_out = width, (task.n_classes if task.is_cls else 1)
-        pool = np.arange(len(y))
-        oof = np.zeros((len(y), self.n_out))
-        bank = token_bank(states, columns, device)
-        folds = []
-        for k, (tr, te) in enumerate(ctx.folds):
-            t_all = y[tr] if task.is_cls else targets(y[tr], task, ctx.seed)[:, 0]
-            mu_sd = token_stats(bank, states, columns, pool[tr], device, ctx.seed + k)
-            strat = y[tr] if task.is_cls and np.bincount(y[tr]).min() >= 2 else None
-            try:
-                i_tr, i_va = train_test_split(
-                    np.arange(len(tr)), test_size=spec.inner_val, random_state=ctx.seed + k, stratify=strat
-                )
-            except ValueError:
-                i_tr, i_va = train_test_split(np.arange(len(tr)), test_size=spec.inner_val, random_state=ctx.seed + k)
-            folds.append(
-                FoldData(ctx.seed + k, mu_sd, pool[tr][i_tr], t_all[i_tr], pool[tr][i_va], t_all[i_va], pool[te])
-            )
-
-        def fit_stack(stack: list[int]) -> list:  # the stack's heads trained together, then their held-out rows
-            part = [folds[k] for k in stack]
-            batcher = FoldBatcher(states, columns, [f.mu_sd for f in part], device, bank)
-            heads = _train_heads(batcher, part, len(columns), width, self.n_out, task.is_cls, spec, device)
-            return list(zip(heads, _predict_heads(heads, batcher, [f.rows_te for f in part], task.is_cls)))
-
-        fitted = []
-        for stack in _stacks(len(folds), states, columns, width, spec, device):
-            fitted += _by_stacks(stack, fit_stack)
-        self.heads = []
-        for (_, te), f, (model, pred) in zip(ctx.folds, folds, fitted):
-            oof[te] = pred
-            self.heads.append(({n: t.detach().cpu() for n, t in model.state_dict().items()}, f.mu_sd))
-        self.oof_metric = oof_metric(oof, y, task)
-        return {self.block: class_columns(oof, task, ctx.top)}
+        return fit_many([AttnJob(self, np.arange(len(ctx.y)), ctx)], states, columns, layer, ctx.device)[0][0]
 
     def transform(self, states: dict, device: torch.device) -> dict:
         """The mean of the fold heads' outputs on new rows (the heads run stacked)."""
         rows = np.arange(len(next(iter(states.values()))[2]))
-        bank = token_bank(states, self.columns, device)
+        return self.apply(states, rows, device, token_bank(states, self.columns, device))
+
+    def apply(self, states: dict, rows: np.ndarray, device: torch.device, bank: dict) -> dict:
+        """transform's blocks for some rows of the states (positions), from a token bank of those states."""
         heads = []
         for state, _ in self.heads:
-            heads.append(AttnHead(len(self.columns), self.width, self.n_out, self.spec).to(device))
+            heads.append(new_head(len(self.columns), self.width, self.n_out, self.spec, device))
             heads[-1].load_state_dict(state)
 
         def predict_stack(stack: list[int]) -> list:
@@ -508,3 +495,76 @@ class Attention:
             for pred in _by_stacks(stack, predict_stack):
                 P += pred / len(heads)
         return {self.block: class_columns(P, self.task, self.top)}
+
+
+@dataclasses.dataclass
+class AttnJob:
+    """One fit's attention among several that read the same token states: the fit's rows as positions in those states,
+    its context (the labels and part folds of its rows, relative to its rows) and the rows its heads are applied to
+    after the fit (positions in the states, or None)."""
+
+    attention: Attention
+    positions: np.ndarray
+    ctx: object
+    apply: np.ndarray | None = None
+
+
+def fit_many(jobs: list[AttnJob], states: dict, columns: list[str], layer: int, device: torch.device) -> list:
+    """The attention of several fits that read the same token states, their heads trained together (in stacks, as the
+    heads of one fit are): every head is the one its fit alone trains, up to float rounding. Fills each job's Attention
+    as Attention.fit_transform does and returns, per job, (its out-of-fold blocks, its blocks of the `apply` rows (as
+    transform gives them) or None)."""
+    from sklearn.model_selection import train_test_split
+
+    width = next(iter(states.values()))[0].shape[1]
+    bank = token_bank(states, columns, device)
+    folds, owned = [], []
+    for job in jobs:
+        att, ctx, pool = job.attention, job.ctx, np.asarray(job.positions)
+        spec, y, task = att.spec, ctx.y, ctx.task
+        att.layer, att.task, att.top, att.columns = layer, task, ctx.top, columns
+        att.width, att.n_out = width, (task.n_classes if task.is_cls else 1)
+        owned.append([])
+        for k, (tr, te) in enumerate(ctx.folds):
+            t_all = y[tr] if task.is_cls else targets(y[tr], task, ctx.seed)[:, 0]
+            mu_sd = token_stats(bank, states, columns, pool[tr], device, ctx.seed + k)
+            strat = y[tr] if task.is_cls and np.bincount(y[tr]).min() >= 2 else None
+            try:
+                i_tr, i_va = train_test_split(
+                    np.arange(len(tr)), test_size=spec.inner_val, random_state=ctx.seed + k, stratify=strat
+                )
+            except ValueError:
+                i_tr, i_va = train_test_split(np.arange(len(tr)), test_size=spec.inner_val, random_state=ctx.seed + k)
+            owned[-1].append(len(folds))
+            folds.append(
+                FoldData(ctx.seed + k, mu_sd, pool[tr][i_tr], t_all[i_tr], pool[tr][i_va], t_all[i_va], pool[te])
+            )
+    groups: dict = {}  # heads that can share a stack: the same settings and outputs
+    for job, mine in zip(jobs, owned):
+        a = job.attention
+        groups.setdefault((a.spec, a.n_out, a.task.is_cls), []).extend(mine)
+    fitted: list = [None] * len(folds)
+    for (spec, n_out, is_cls), members in groups.items():
+
+        def fit_stack(stack: list[int], members=members, spec=spec, n_out=n_out, is_cls=is_cls) -> list:
+            part = [folds[members[k]] for k in stack]  # the stack's heads trained together, then their held-out rows
+            batcher = FoldBatcher(states, columns, [f.mu_sd for f in part], device, bank)
+            heads = _train_heads(batcher, part, len(columns), width, n_out, is_cls, spec, device)
+            return list(zip(heads, _predict_heads(heads, batcher, [f.rows_te for f in part], is_cls)))
+
+        for stack in _stacks(len(members), states, columns, width, spec, device):
+            for k, result in zip(stack, _by_stacks(stack, fit_stack)):
+                fitted[members[k]] = result
+    out = []
+    for job, mine in zip(jobs, owned):
+        att, ctx = job.attention, job.ctx
+        oof = np.zeros((len(ctx.y), att.n_out))
+        att.heads = []
+        for (_, te), f in zip(ctx.folds, mine):
+            model, pred = fitted[f]
+            oof[te] = pred
+            att.heads.append(({n: t.detach().cpu() for n, t in model.state_dict().items()}, folds[f].mu_sd))
+        att.oof_metric = oof_metric(oof, ctx.y, ctx.task)
+        applied = None if job.apply is None else att.apply(states, np.asarray(job.apply), device, bank)
+        out.append(({att.block: class_columns(oof, ctx.task, ctx.top)}, applied))
+    return out
