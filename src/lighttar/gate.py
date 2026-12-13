@@ -139,6 +139,10 @@ class GatedLightTAR(MetaEstimatorMixin, BaseEstimator):
         workers = {None: 2, -1: 2 * len(splits)}.get(self.n_jobs, self.n_jobs)
         run = _GateRun(lt, X, y, splits, is_cls, predictor, self.gate_scoring, max(1, workers))
         run.prepare(embeddings, layer_states)
+        from ._encoder import default_device
+        from ._ridge import load_cuda_linalg
+
+        load_cuda_linalg(default_device(lt.device))  # before the threads: torch's first CUDA linear-algebra call
         chosen, features = run.parallel() if self.parallel else run.sequential()
         t0 = time.perf_counter()
         self.estimator_ = clone(self.estimator).fit(features, y)

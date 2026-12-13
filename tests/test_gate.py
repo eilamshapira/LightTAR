@@ -2,10 +2,14 @@
 precomputed embeddings with the attention and pls off, so they run on the CPU without the encoder; the last one runs
 the encoder (LIGHTTAR_TEST_ENCODER=1)."""
 
+import subprocess
+import sys
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pytest
+import torch
 from sklearn.base import BaseEstimator, ClassifierMixin, clone, is_classifier, is_regressor
 from sklearn.linear_model import LogisticRegression, Ridge
 
@@ -277,3 +281,23 @@ def test_with_the_encoder():
     both = ~np.isnan(b.gate_scores_)
     np.testing.assert_allclose(a.gate_scores_[both], b.gate_scores_[both], atol=1e-3)
     assert a.predict(X.iloc[:9]).shape == (9,)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_the_gate_on_a_gpu_in_a_fresh_process():
+    """torch loads its CUDA linear-algebra library on the first such call, and two threads making it at once fail; in a
+    fresh process the gate's fits would make it at the same time, each solving its ridge in a thread of its own."""
+    code = f"""
+import sys
+sys.path.insert(0, {str(Path(__file__).parent)!r})
+from sklearn.linear_model import LogisticRegression
+from conftest import table, unit_rows
+from lighttar import GatedLightTAR, LightTAR
+X, good = table(600)
+emb = {{"review": unit_rows(600, seed=0), "title": unit_rows(600, seed=100)}}
+lt = LightTAR(columns=["review", "title"], attention=False, pls=False, device="cuda")
+gate = GatedLightTAR(LogisticRegression(max_iter=2000), lighttar=lt)
+print(gate.fit(X.drop(columns=["color"]), (good > 0).astype(int), embeddings=emb).gate_decision_)
+"""
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr[-3000:]

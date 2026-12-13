@@ -9,6 +9,7 @@ residual of CG_RTOL.
 
 from __future__ import annotations
 
+import threading
 import warnings
 
 import numpy as np
@@ -21,6 +22,23 @@ REFINE_MAX_STEPS = 30  # iterative refinement steps before the float64 Cholesky 
 GRAM_BLOCK = 512  # rows per block of the sparse Gram matrix
 CG_RTOL = 1e-6  # above KERNEL_MAX_ROWS: the conjugate gradients stop at this relative residual
 CG_MAX_ITER = 10_000
+
+_LINALG_LOCK = threading.Lock()
+_linalg_loaded = False
+
+
+def load_cuda_linalg(device: torch.device) -> None:
+    """Make torch's first CUDA linear-algebra call, once per process and under a lock. torch loads that library on the
+    first such call, and the load is not thread-safe: two threads making the first call at once fail with "lazy wrapper
+    should be called at most once" (every torch version so far). The gate's fits solve their ridges in threads of their
+    own, at the same time; so do LightTAR fits run in a caller's threads."""
+    global _linalg_loaded
+    if _linalg_loaded or device.type != "cuda":
+        return
+    with _LINALG_LOCK:
+        if not _linalg_loaded:
+            torch.linalg.cholesky_ex(torch.ones(1, 1, device=device))
+            _linalg_loaded = True
 
 
 class LinearModel:
@@ -247,6 +265,7 @@ def cross_fit_sparse(X, y: np.ndarray, task: Task, fold_list: list, alphas: tupl
     TF-IDF matrix: exact kernel form up to KERNEL_MAX_ROWS rows, else block conjugate gradients. Ties go to the smaller
     alpha. The kernel form runs on the CPU when its matrices would take more than half of the GPU's free memory (or
     do not fit after all): the same solves."""
+    load_cuda_linalg(device)
     exact = X.shape[0] <= KERNEL_MAX_ROWS and X.shape[1] > 0
     if exact and device.type == "cuda" and kernel_bytes(X) > torch.cuda.mem_get_info(device)[0] // 2:
         device = torch.device("cpu")  # leave the GPU to the parts that run beside the ridge
